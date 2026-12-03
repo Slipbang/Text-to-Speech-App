@@ -1,4 +1,4 @@
-import { VoiceOption, VoiceStyle, SamplePreset, VoiceTag, TextHistoryItem } from "./types";
+import type { VoiceOption, VoiceStyle, SamplePreset, VoiceTag, TextHistoryItem } from "./types";
 
 export const VOICE_TAG_CATEGORIES = [
   { id: "emotion", label: "Эмоции", description: "Эмоциональная окраска речи" },

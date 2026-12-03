@@ -9,6 +9,19 @@ import { TextHistory } from "./components/TextHistory";
 import { SAMPLE_PRESETS, VOICES, VOICE_STYLES, DEFAULT_TEXT_HISTORY } from "./constants";
 import { TTSHistoryItem, SamplePreset, UserVoiceProfile, TextHistoryItem, VoicePreferences } from "./types";
 import {
+  loadClipHistory,
+  loadDraft,
+  loadProfiles,
+  loadTextHistory,
+  loadVoicePreferences,
+  saveClipHistory,
+  saveDraft,
+  saveProfiles,
+  saveTextHistory,
+  saveVoicePreferences,
+  storageWarnings,
+} from "./storage";
+import {
   Volume2,
   Sparkles,
   Loader2,
@@ -16,7 +29,6 @@ import {
   Cpu,
   Laptop,
   Upload,
-  Plus,
   Briefcase,
   CheckCircle2,
 } from "lucide-react";
@@ -31,63 +43,70 @@ const DEFAULT_PREFERENCES: VoicePreferences = {
   engine: "gemini",
 };
 
-const getSavedVoicePreferences = (): VoicePreferences => {
-  try {
-    const raw = localStorage.getItem("tts_voice_preferences");
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      return {
-        voice: typeof parsed.voice === "string" ? parsed.voice : DEFAULT_PREFERENCES.voice,
-        style: typeof parsed.style === "string" ? parsed.style : DEFAULT_PREFERENCES.style,
-        pitch: typeof parsed.pitch === "string" ? parsed.pitch : DEFAULT_PREFERENCES.pitch,
-        pitchLock: typeof parsed.pitchLock === "boolean" ? parsed.pitchLock : DEFAULT_PREFERENCES.pitchLock,
-        customInstruction:
-          typeof parsed.customInstruction === "string"
-            ? parsed.customInstruction
-            : DEFAULT_PREFERENCES.customInstruction,
-        playbackRate:
-          typeof parsed.playbackRate === "number"
-            ? parsed.playbackRate
-            : DEFAULT_PREFERENCES.playbackRate,
-        engine:
-          parsed.engine === "browser" || parsed.engine === "gemini"
-            ? parsed.engine
-            : DEFAULT_PREFERENCES.engine,
-      };
+function useAudioStorage<T>(
+  key: "profiles" | "clips",
+  load: () => Promise<T[]>,
+  save: (items: T[]) => Promise<void>
+) {
+  const [items, setItems] = useState<T[]>([]);
+  const [status, setStatus] = useState<"loading" | "ready" | "unavailable">("loading");
+  const [hasError, setHasError] = useState(false);
+  const loadedItems = useRef<T[] | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    load().then((saved) => {
+      if (cancelled) return;
+      loadedItems.current = saved;
+      setItems(saved);
+      setHasError(Boolean(storageWarnings[key]));
+      setStatus("ready");
+    }).catch(() => {
+      if (cancelled) return;
+      setHasError(true);
+      setStatus("unavailable");
+    });
+    return () => { cancelled = true; };
+  }, [key, load]);
+
+  useEffect(() => {
+    // Loading a list must not trigger a write, including when effects replay.
+    if (status !== "ready" || items === loadedItems.current) return;
+    let cancelled = false;
+    save(items).then(
+      () => { if (!cancelled) setHasError(false); },
+      () => { if (!cancelled) setHasError(true); },
+    );
+    return () => { cancelled = true; };
+  }, [items, save, status]);
+
+  return [items, setItems, status === "loading", hasError] as const;
+}
+
+function useSaveLocalValue<T>(value: T, save: (value: T) => void) {
+  const [hasError, setHasError] = useState(false);
+  const previous = useRef(value);
+  useEffect(() => {
+    if (Object.is(previous.current, value)) return;
+    previous.current = value;
+    try {
+      save(value);
+      setHasError(false);
+    } catch {
+      setHasError(true);
     }
-  } catch (e) {
-    console.error("Failed to load voice preferences:", e);
-  }
-  return DEFAULT_PREFERENCES;
-};
+  }, [save, value]);
+  return hasError;
+}
 
 export default function App() {
-  const initialPrefs = useRef<VoicePreferences>(getSavedVoicePreferences()).current;
+  const [initialPrefs] = useState(() => loadVoicePreferences(DEFAULT_PREFERENCES));
 
   // Saved Text History & Library
-  const [textHistory, setTextHistory] = useState<TextHistoryItem[]>(() => {
-    try {
-      const saved = localStorage.getItem("tts_saved_text_history");
-      if (saved) {
-        const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
-      }
-    } catch (e) {
-      console.error(e);
-    }
-    return DEFAULT_TEXT_HISTORY;
-  });
+  const [textHistory, setTextHistory] = useState(() => loadTextHistory() ?? DEFAULT_TEXT_HISTORY);
 
   // TTS State: initialized from persistent storage or default text
-  const [text, setText] = useState<string>(() => {
-    try {
-      const savedDraft = localStorage.getItem("tts_current_draft_text");
-      if (savedDraft && savedDraft.trim().length > 0) return savedDraft;
-    } catch (e) {
-      console.error(e);
-    }
-    return DEFAULT_TEXT_HISTORY[0]?.text || "";
-  });
+  const [text, setText] = useState(() => loadDraft() ?? DEFAULT_TEXT_HISTORY[0]?.text ?? "");
 
   // Voice, Style, Pitch, and Prosody settings (persisted across app restarts)
   const [selectedVoice, setSelectedVoice] = useState<string>(initialPrefs.voice);
@@ -104,21 +123,26 @@ export default function App() {
     setTimeout(() => setToastMessage(null), 3500);
   };
 
-  // Automatically save voice preferences whenever any voice/style/pitch parameter changes
+  const [preferencesError, setPreferencesError] = useState(false);
+  const lastSavedPreferences = useRef(initialPrefs);
   useEffect(() => {
+    const prefs: VoicePreferences = {
+      voice: selectedVoice,
+      style: selectedStyle,
+      pitch: selectedPitch,
+      pitchLock,
+      customInstruction,
+      playbackRate,
+      engine,
+    };
+    const previous = lastSavedPreferences.current;
+    if (JSON.stringify(previous) === JSON.stringify(prefs)) return;
     try {
-      const prefs: VoicePreferences = {
-        voice: selectedVoice,
-        style: selectedStyle,
-        pitch: selectedPitch,
-        pitchLock,
-        customInstruction,
-        playbackRate,
-        engine,
-      };
-      localStorage.setItem("tts_voice_preferences", JSON.stringify(prefs));
-    } catch (e) {
-      console.error("Failed to save voice preferences to localStorage:", e);
+      saveVoicePreferences(prefs);
+      lastSavedPreferences.current = prefs;
+      setPreferencesError(false);
+    } catch {
+      setPreferencesError(true);
     }
   }, [
     selectedVoice,
@@ -130,27 +154,12 @@ export default function App() {
     engine,
   ]);
 
-  // Automatically persist draft text
-  useEffect(() => {
-    try {
-      localStorage.setItem("tts_current_draft_text", text);
-    } catch (e) {
-      console.error(e);
-    }
-  }, [text]);
+  const draftError = useSaveLocalValue(text, saveDraft);
+  const textsError = useSaveLocalValue(textHistory, saveTextHistory);
 
   // Custom User Voice Profiles (e.g. boss voice from uploaded file, recorded voice, etc.)
-  const [userVoiceProfiles, setUserVoiceProfiles] = useState<UserVoiceProfile[]>(() => {
-    try {
-      const savedList = localStorage.getItem("tts_user_voice_profiles");
-      if (savedList) return JSON.parse(savedList);
-      const oldSingle = localStorage.getItem("tts_user_voice_profile");
-      if (oldSingle) return [JSON.parse(oldSingle)];
-      return [];
-    } catch {
-      return [];
-    }
-  });
+  const [userVoiceProfiles, setUserVoiceProfiles, profilesLoading, profilesError] =
+    useAudioStorage("profiles", loadProfiles, saveProfiles);
 
   const [isVoiceModalOpen, setIsVoiceModalOpen] = useState<boolean>(false);
   const [editingVoiceProfile, setEditingVoiceProfile] = useState<UserVoiceProfile | null>(null);
@@ -163,13 +172,8 @@ export default function App() {
   const [rateLimitCountdown, setRateLimitCountdown] = useState<number | null>(null);
   const [currentAudioUrl, setCurrentAudioUrl] = useState<string | null>(null);
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
-  const [history, setHistory] = useState<TTSHistoryItem[]>(() => {
-    try {
-      const savedHistory = localStorage.getItem("tts_audio_clip_history");
-      if (savedHistory) return JSON.parse(savedHistory);
-    } catch {}
-    return [];
-  });
+  const [history, setHistory, clipsLoading, clipsError] =
+    useAudioStorage("clips", loadClipHistory, saveClipHistory);
   const [activeClipId, setActiveClipId] = useState<string | null>(null);
 
   // Rate limit countdown timer
@@ -184,17 +188,6 @@ export default function App() {
     return () => clearInterval(timer);
   }, [rateLimitCountdown]);
 
-  // Persist history clips
-  useEffect(() => {
-    try {
-      localStorage.setItem("tts_audio_clip_history", JSON.stringify(history.slice(0, 10)));
-    } catch (e) {
-      try {
-        const lightweight = history.slice(0, 10).map((h) => ({ ...h, audioBase64: undefined }));
-        localStorage.setItem("tts_audio_clip_history", JSON.stringify(lightweight));
-      } catch {}
-    }
-  }, [history]);
 
   // Web Speech synthesis ref
   const synthRef = useRef<SpeechSynthesis | null>(null);
@@ -226,11 +219,6 @@ export default function App() {
       } else {
         updated = [profile, ...prev];
       }
-      try {
-        localStorage.setItem("tts_user_voice_profiles", JSON.stringify(updated));
-      } catch (e) {
-        console.error(e);
-      }
       return updated;
     });
 
@@ -239,15 +227,7 @@ export default function App() {
   };
 
   const handleDeleteVoiceProfile = (id: string) => {
-    setUserVoiceProfiles((prev) => {
-      const updated = prev.filter((p) => p.id !== id);
-      try {
-        localStorage.setItem("tts_user_voice_profiles", JSON.stringify(updated));
-      } catch (e) {
-        console.error(e);
-      }
-      return updated;
-    });
+    setUserVoiceProfiles((prev) => prev.filter((p) => p.id !== id));
 
     if (selectedVoice === id) {
       setSelectedVoice("Kore");
@@ -319,11 +299,6 @@ export default function App() {
         updated = [newItem, ...prev.slice(0, 49)];
       }
 
-      try {
-        localStorage.setItem("tts_saved_text_history", JSON.stringify(updated));
-      } catch (e) {
-        console.error(e);
-      }
       return updated;
     });
   };
@@ -347,55 +322,30 @@ export default function App() {
   };
 
   const handleDeleteHistoryItem = (id: string) => {
-    setTextHistory((prev) => {
-      const updated = prev.filter((item) => item.id !== id);
-      try {
-        localStorage.setItem("tts_saved_text_history", JSON.stringify(updated));
-      } catch (e) {
-        console.error(e);
-      }
-      return updated;
-    });
+    setTextHistory((prev) => prev.filter((item) => item.id !== id));
     showToast("Текст удален из истории");
   };
 
   const handleToggleFavoriteText = (id: string) => {
-    setTextHistory((prev) => {
-      const updated = prev.map((item) =>
+    setTextHistory((prev) =>
+      prev.map((item) =>
         item.id === id ? { ...item, isFavorite: !item.isFavorite } : item
-      );
-      try {
-        localStorage.setItem("tts_saved_text_history", JSON.stringify(updated));
-      } catch (e) {
-        console.error(e);
-      }
-      return updated;
-    });
+      )
+    );
   };
 
   const handleUpdateTextTitle = (id: string, newTitle: string) => {
-    setTextHistory((prev) => {
-      const updated = prev.map((item) =>
+    setTextHistory((prev) =>
+      prev.map((item) =>
         item.id === id ? { ...item, title: newTitle } : item
-      );
-      try {
-        localStorage.setItem("tts_saved_text_history", JSON.stringify(updated));
-      } catch (e) {
-        console.error(e);
-      }
-      return updated;
-    });
+      )
+    );
     showToast("Название обновлено");
   };
 
   const handleClearTextHistory = () => {
     if (window.confirm("Вы уверены, что хотите очистить всю историю текстов?")) {
       setTextHistory([]);
-      try {
-        localStorage.removeItem("tts_saved_text_history");
-      } catch (e) {
-        console.error(e);
-      }
       showToast("История текстов очищена");
     }
   };
@@ -560,7 +510,8 @@ export default function App() {
       setIsRateLimited(false);
       setRateLimitCountdown(null);
 
-      const audioUrl = `data:audio/mp3;base64,${data.audioBase64}`;
+      const mimeType = data.mimeType === "audio/mpeg" ? "audio/mpeg" : "audio/mp3";
+      const audioUrl = `data:${mimeType};base64,${data.audioBase64}`;
       setCurrentAudioUrl(audioUrl);
 
       const voiceLabel = activeCustomProfile
@@ -575,7 +526,6 @@ export default function App() {
         style: selectedStyle,
         timestamp: Date.now(),
         audioUrl,
-        audioBase64: data.audioBase64,
         duration: data.duration || 3,
         format: "mp3",
         engine: "gemini",
@@ -656,9 +606,6 @@ export default function App() {
   const handleClearHistory = () => {
     setHistory([]);
     setActiveClipId(null);
-    try {
-      localStorage.removeItem("tts_audio_clip_history");
-    } catch {}
   };
 
   const currentVoiceObj = activeCustomProfile
@@ -669,6 +616,18 @@ export default function App() {
     : VOICES.find((v) => v.id === selectedVoice) || VOICES[0];
 
   const currentStyleObj = VOICE_STYLES.find((s) => s.id === selectedStyle) || VOICE_STYLES[0];
+
+  const storageErrors = [
+    profilesError && "профили голосов",
+    clipsError && "история озвучек",
+    textsError && "история текстов",
+    draftError && "черновик",
+    preferencesError && "настройки озвучки",
+  ].filter(Boolean).join(", ");
+
+  if (profilesLoading || clipsLoading) {
+    return <main className="p-6 text-sm text-slate-600" role="status">Загрузка данных…</main>;
+  }
 
   return (
     <div className="min-h-screen bg-slate-50 flex flex-col justify-between text-slate-900 selection:bg-indigo-500 selection:text-white">
@@ -747,6 +706,11 @@ export default function App() {
 
       {/* Main Container */}
       <main className="max-w-5xl mx-auto w-full px-4 sm:px-6 py-6 space-y-6 flex-1">
+        {storageErrors && (
+          <div id="storage-warning" role="alert" className="rounded-xl border border-amber-300 bg-amber-50 p-4 text-sm text-amber-950">
+            Сбой хранилища ({storageErrors}). Изменения текущего сеанса могут потеряться после перезагрузки.
+          </div>
+        )}
         {/* Error Alert */}
         {errorMessage && (
           <div
@@ -868,9 +832,6 @@ export default function App() {
                   ? "Звонкая"
                   : "Естественная"}
               </strong> • Формат: <strong className="text-emerald-700">MP3 128 kbps</strong>
-            </span>
-            <span className="text-[10px] text-emerald-600 bg-emerald-50 px-1.5 py-0.5 rounded border border-emerald-200">
-              Сохраняются
             </span>
           </div>
 

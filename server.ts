@@ -12,7 +12,7 @@ import {
   voiceAnalysisSchema,
   VOICE_SAMPLE_TOO_LARGE,
   VOICE_SAMPLE_UNSUPPORTED,
-} from "./src/voiceAnalysis";
+} from "./src/voiceAnalysis.ts";
 
 const app = express();
 const PORT = 3000;

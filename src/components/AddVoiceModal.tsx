@@ -52,7 +52,7 @@ export function AddVoiceModal({
     editingProfile?.role || "Озвучка продуктовых демо и релизов ИТ-компании"
   );
   const [audioBlob, setAudioBlob] = useState<Blob | null>(null);
-  const [audioUrl, setAudioUrl] = useState<string | null>(editingProfile?.audioUrl || null);
+  const [audioUrl, setAudioUrl] = useState<string | null>(editingProfile?.audioBase64 ?? null);
   const [audioBase64, setAudioBase64] = useState<string | null>(editingProfile?.audioBase64 || null);
   const [fileName, setFileName] = useState<string | null>(editingProfile?.fileName || null);
   const [fileSizeStr, setFileSizeStr] = useState<string | null>(null);
@@ -102,7 +102,7 @@ export function AddVoiceModal({
       setVoiceRole(editingProfile.role || "Озвучка продуктовых демо");
       setActiveTab(editingProfile.source || "upload");
       setAudioBase64(editingProfile.audioBase64 || null);
-      setAudioUrl((editingProfile.audioBase64?.startsWith("data:") ? editingProfile.audioBase64 : null) || editingProfile.audioUrl || null);
+      setAudioUrl(editingProfile.audioBase64 ?? null);
       const savedMime = editingProfile.audioBase64?.match(/^data:([^,]+);base64,/)?.[1]?.replace(/;base64$/, "");
       setMimeType(savedMime || "audio/mp3");
       setFileName(editingProfile.fileName || null);
