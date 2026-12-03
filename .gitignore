@@ -6,6 +6,5 @@ coverage/
 *.log
 .env*
 .codex/
-workSpace/
 AGENTS.md
 !.env.example
