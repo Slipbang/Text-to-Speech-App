@@ -5,4 +5,7 @@ coverage/
 .DS_Store
 *.log
 .env*
+.codex/
+workSpace/
+AGENTS.md
 !.env.example

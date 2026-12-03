@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect } from "react";
+import { useState, useRef, useEffect, useCallback } from "react";
 import { UserVoiceProfile } from "../types";
 import {
   Mic,
@@ -49,15 +49,28 @@ export function AddVoiceModal({
 
   // Microphone recording state
   const [isRecording, setIsRecording] = useState(false);
+  const [isStartingRecording, setIsStartingRecording] = useState(false);
   const [recordDuration, setRecordDuration] = useState(editingProfile?.duration || 0);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const audioChunksRef = useRef<Blob[]>([]);
   const timerIntervalRef = useRef<number | null>(null);
+  const recordingStartRef = useRef(false);
+  const shouldRestoreRecordingFocusRef = useRef(false);
+  const stopRecordingButtonRef = useRef<HTMLButtonElement | null>(null);
+  const sessionIdRef = useRef(0);
+  const sampleSourceRef = useRef<UserVoiceProfile["source"] | null>(editingProfile?.source || null);
+  const fileReaderRef = useRef<FileReader | null>(null);
+  const metadataAudioRef = useRef<HTMLAudioElement | null>(null);
+  const analysisControllerRef = useRef<AbortController | null>(null);
+  const ownedAudioUrlRef = useRef<string | null>(null);
 
   // Playback preview state
   const [isPlayingPreview, setIsPlayingPreview] = useState(false);
   const previewAudioRef = useRef<HTMLAudioElement | null>(null);
+  const modalRef = useRef<HTMLDivElement | null>(null);
+  const returnFocusRef = useRef<HTMLElement | null>(null);
+  const closeModalRef = useRef<() => void>(() => undefined);
 
   // Analysis state
   const [isAnalyzing, setIsAnalyzing] = useState(false);
@@ -78,10 +91,13 @@ export function AddVoiceModal({
       setVoiceRole(editingProfile.role || "Озвучка продуктовых демо");
       setActiveTab(editingProfile.source || "upload");
       setAudioBase64(editingProfile.audioBase64 || null);
-      setAudioUrl(editingProfile.audioUrl || null);
+      setAudioUrl((editingProfile.audioBase64?.startsWith("data:") ? editingProfile.audioBase64 : null) || editingProfile.audioUrl || null);
+      const savedMime = editingProfile.audioBase64?.match(/^data:([^,]+);base64,/)?.[1]?.replace(/;base64$/, "");
+      setMimeType(savedMime || "audio/mp3");
       setFileName(editingProfile.fileName || null);
       setRecordDuration(editingProfile.duration || 0);
       setAnalysisResult(editingProfile.analysis || null);
+      sampleSourceRef.current = editingProfile.source;
     } else {
       setVoiceName("Голос начальника");
       setVoiceRole("Озвучка продуктовых демо и релизов ИТ-компании");
@@ -96,17 +112,38 @@ export function AddVoiceModal({
     }
   }, [editingProfile, isOpen]);
 
-  useEffect(() => {
-    if (!isOpen) {
-      cleanupStream();
-      if (previewAudioRef.current) {
-        previewAudioRef.current.pause();
-      }
-      setIsPlayingPreview(false);
+  const cleanupSession = useCallback(() => {
+    sessionIdRef.current += 1;
+    analysisControllerRef.current?.abort();
+    analysisControllerRef.current = null;
+    if (fileReaderRef.current?.readyState === FileReader.LOADING) {
+      fileReaderRef.current.abort();
     }
-  }, [isOpen]);
-
-  const cleanupStream = () => {
+    fileReaderRef.current = null;
+    if (previewAudioRef.current) {
+      previewAudioRef.current.pause();
+      previewAudioRef.current.currentTime = 0;
+    }
+    setIsPlayingPreview(false);
+    setIsAnalyzing(false);
+    metadataAudioRef.current?.pause();
+    if (metadataAudioRef.current) {
+      metadataAudioRef.current.removeAttribute("src");
+      metadataAudioRef.current.load();
+      metadataAudioRef.current = null;
+    }
+    const recorder = mediaRecorderRef.current;
+    mediaRecorderRef.current = null;
+    if (recorder && recorder.state !== "inactive") {
+      recorder.ondataavailable = null;
+      recorder.onstop = null;
+      recorder.onerror = null;
+      try {
+        recorder.stop();
+      } catch {
+        // The recorder may already have stopped while the session was being closed.
+      }
+    }
     if (streamRef.current) {
       streamRef.current.getTracks().forEach((track) => track.stop());
       streamRef.current = null;
@@ -115,18 +152,115 @@ export function AddVoiceModal({
       clearInterval(timerIntervalRef.current);
       timerIntervalRef.current = null;
     }
+    recordingStartRef.current = false;
+    setIsStartingRecording(false);
     setIsRecording(false);
+  }, []);
+
+  const revokeOwnedAudioUrl = () => {
+    if (ownedAudioUrlRef.current) {
+      URL.revokeObjectURL(ownedAudioUrlRef.current);
+      ownedAudioUrlRef.current = null;
+    }
   };
+
+  const replaceSampleUrl = (url: string) => {
+    revokeOwnedAudioUrl();
+    ownedAudioUrlRef.current = url;
+    setAudioUrl(url);
+  };
+
+  const changeActiveTab = (tab: "upload" | "microphone") => {
+    if (tab === activeTab) return;
+    if (activeTab === "microphone" && (recordingStartRef.current || isRecording)) {
+      cleanupSession();
+      revokeOwnedAudioUrl();
+      setAudioBlob(null);
+      setAudioUrl(null);
+      setAudioBase64(null);
+      setFileName(null);
+      setFileSizeStr(null);
+      setRecordDuration(0);
+      setAnalysisResult(null);
+      sampleSourceRef.current = null;
+    }
+    setActiveTab(tab);
+  };
+
+  useEffect(() => {
+    if (!isOpen) {
+      cleanupSession();
+      revokeOwnedAudioUrl();
+      setAudioUrl(null);
+      setAudioBlob(null);
+      setAudioBase64(null);
+      returnFocusRef.current?.focus();
+      return;
+    }
+
+    returnFocusRef.current = document.activeElement instanceof HTMLElement
+      ? document.activeElement
+      : null;
+    const modal = modalRef.current;
+    const firstControl = Array.from(modal?.querySelectorAll<HTMLElement>(
+      'button:not([disabled]), input:not([disabled]), [tabindex]:not([tabindex="-1"])'
+    ) ?? []).find((element) => element.getClientRects().length > 0);
+    firstControl?.focus();
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        closeModalRef.current();
+        return;
+      }
+      if (event.key !== "Tab" || !modal) return;
+      const controls = Array.from(
+        modal.querySelectorAll<HTMLElement>(
+          'button:not([disabled]), input:not([disabled]), [tabindex]:not([tabindex="-1"])'
+        )
+      ).filter((element) => element.getClientRects().length > 0);
+      if (controls.length === 0) {
+        event.preventDefault();
+        modal.focus();
+        return;
+      }
+      const first = controls[0];
+      const last = controls[controls.length - 1];
+      if (event.shiftKey && (document.activeElement === first || !modal.contains(document.activeElement))) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && (document.activeElement === last || !modal.contains(document.activeElement))) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+    document.addEventListener("keydown", handleKeyDown);
+    return () => document.removeEventListener("keydown", handleKeyDown);
+  }, [isOpen, cleanupSession]);
+
+  useEffect(() => () => {
+    cleanupSession();
+    revokeOwnedAudioUrl();
+    returnFocusRef.current?.focus();
+  }, [cleanupSession]);
+
+  const closeModal = () => {
+    cleanupSession();
+    revokeOwnedAudioUrl();
+    onClose();
+    returnFocusRef.current?.focus();
+  };
+  closeModalRef.current = closeModal;
 
   // Handle file selection
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = "";
     if (!file) return;
     processAudioFile(file);
   };
 
   const processAudioFile = (file: File) => {
-    setErrorMsg(null);
     if (!file.type.startsWith("audio/") && !file.name.match(/\.(mp3|wav|m4a|ogg|aac|flac|webm)$/i)) {
       setErrorMsg("Пожалуйста, выберите аудиофайл (MP3, WAV, M4A, OGG, AAC или WEBM).");
       return;
@@ -138,25 +272,50 @@ export function AddVoiceModal({
       return;
     }
 
+    cleanupSession();
+    const sampleId = sessionIdRef.current;
+    setErrorMsg(null);
     setFileName(file.name);
     setFileSizeStr((file.size / (1024 * 1024)).toFixed(2) + " MB");
-    setMimeType(file.type || "audio/mp3");
+    setMimeType(file.type || "audio/mpeg");
+    sampleSourceRef.current = "upload";
     setAnalysisResult(null);
+    setAudioBase64(null);
+    setRecordDuration(0);
 
     const blobUrl = URL.createObjectURL(file);
-    setAudioUrl(blobUrl);
+    replaceSampleUrl(blobUrl);
     setAudioBlob(file);
 
     const reader = new FileReader();
-    reader.readAsDataURL(file);
-    reader.onloadend = () => {
-      setAudioBase64(reader.result as string);
+    fileReaderRef.current = reader;
+    reader.onload = () => {
+      if (sampleId !== sessionIdRef.current) return;
+      setAudioBase64(typeof reader.result === "string" ? reader.result : null);
     };
+    reader.onerror = () => {
+      if (sampleId === sessionIdRef.current) {
+        setErrorMsg("Не удалось прочитать аудиофайл. Выберите его ещё раз.");
+      }
+    };
+    reader.readAsDataURL(file);
 
     // Calculate approximate duration via Audio element
     const tempAudio = new Audio(blobUrl);
+    metadataAudioRef.current = tempAudio;
     tempAudio.onloadedmetadata = () => {
-      setRecordDuration(Math.round(tempAudio.duration));
+      if (sampleId === sessionIdRef.current) setRecordDuration(Math.round(tempAudio.duration));
+      tempAudio.removeAttribute("src");
+      tempAudio.load();
+      if (metadataAudioRef.current === tempAudio) metadataAudioRef.current = null;
+    };
+    tempAudio.onerror = () => {
+      if (sampleId === sessionIdRef.current) {
+        setErrorMsg("Не удалось открыть аудиофайл для предпрослушивания.");
+      }
+      tempAudio.removeAttribute("src");
+      tempAudio.load();
+      if (metadataAudioRef.current === tempAudio) metadataAudioRef.current = null;
     };
   };
 
@@ -175,19 +334,28 @@ export function AddVoiceModal({
 
   // Microphone recording
   const startRecording = async () => {
+    if (recordingStartRef.current || isRecording || !isOpen) return;
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
+      setErrorMsg("Запись звука не поддерживается в этом браузере.");
+      return;
+    }
+    shouldRestoreRecordingFocusRef.current = document.activeElement === document.getElementById("add-voice-start-recording");
+    cleanupSession();
+    recordingStartRef.current = true;
+    setIsStartingRecording(true);
+    const recordingId = sessionIdRef.current;
     setErrorMsg(null);
     audioChunksRef.current = [];
     setAudioBlob(null);
+    revokeOwnedAudioUrl();
     setAudioUrl(null);
     setAudioBase64(null);
     setAnalysisResult(null);
-    setFileName("recording.webm");
+    setFileName(null);
+    setFileSizeStr(null);
+    setRecordDuration(0);
 
     try {
-      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-        throw new Error("Запись звука не поддерживается в этом браузере.");
-      }
-
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: {
           echoCancellation: true,
@@ -195,55 +363,133 @@ export function AddVoiceModal({
           sampleRate: 44100,
         },
       });
+      if (recordingId !== sessionIdRef.current || !isOpen) {
+        stream.getTracks().forEach((track) => track.stop());
+        return;
+      }
       streamRef.current = stream;
 
-      const detectedMime = MediaRecorder.isTypeSupported("audio/webm;codecs=opus")
-        ? "audio/webm;codecs=opus"
-        : "audio/webm";
-      setMimeType(detectedMime);
+      const supportedMimes = ["audio/webm;codecs=opus", "audio/webm", "audio/ogg;codecs=opus"];
+      const detectedMime = supportedMimes.find((mime) => MediaRecorder.isTypeSupported(mime));
+      if (!detectedMime) {
+        throw new DOMException("Нет подходящего формата записи аудио.", "NotSupportedError");
+      }
 
       const mediaRecorder = new MediaRecorder(stream, { mimeType: detectedMime });
       mediaRecorderRef.current = mediaRecorder;
 
       mediaRecorder.ondataavailable = (event) => {
-        if (event.data && event.data.size > 0) {
+        if (recordingId === sessionIdRef.current && event.data && event.data.size > 0) {
           audioChunksRef.current.push(event.data);
         }
       };
 
       mediaRecorder.onstop = () => {
-        const finalBlob = new Blob(audioChunksRef.current, { type: detectedMime });
+        if (recordingId !== sessionIdRef.current) return;
+        if (timerIntervalRef.current !== null) {
+          clearInterval(timerIntervalRef.current);
+          timerIntervalRef.current = null;
+        }
+        stream.getTracks().forEach((track) => track.stop());
+        streamRef.current = null;
+        mediaRecorderRef.current = null;
+        recordingStartRef.current = false;
+        setIsStartingRecording(false);
+        setIsRecording(false);
+        if (document.activeElement === stopRecordingButtonRef.current) {
+          window.requestAnimationFrame(() => document.getElementById("add-voice-start-recording")?.focus());
+        }
+        const actualMime = audioChunksRef.current.find((chunk) => chunk.type)?.type || mediaRecorder.mimeType || detectedMime;
+        const finalBlob = new Blob(audioChunksRef.current, { type: actualMime });
+        if (finalBlob.size === 0) {
+          setAudioBlob(null);
+          setAudioUrl(null);
+          setAudioBase64(null);
+          setFileName(null);
+          setFileSizeStr(null);
+          setErrorMsg("Запись не содержит аудио. Попробуйте записать образец ещё раз.");
+          return;
+        }
+        setMimeType(actualMime);
+        sampleSourceRef.current = "microphone";
         setAudioBlob(finalBlob);
         const url = URL.createObjectURL(finalBlob);
-        setAudioUrl(url);
+        replaceSampleUrl(url);
+        setFileName(`recording.${actualMime.includes("ogg") ? "ogg" : "webm"}`);
+        setFileSizeStr((finalBlob.size / (1024 * 1024)).toFixed(2) + " MB");
 
         const reader = new FileReader();
-        reader.readAsDataURL(finalBlob);
-        reader.onloadend = () => {
-          setAudioBase64(reader.result as string);
+        fileReaderRef.current = reader;
+        reader.onload = () => {
+          if (recordingId === sessionIdRef.current) {
+            setAudioBase64(typeof reader.result === "string" ? reader.result : null);
+          }
         };
+        reader.onerror = () => {
+          if (recordingId === sessionIdRef.current) setErrorMsg("Не удалось подготовить запись для анализа.");
+        };
+        reader.readAsDataURL(finalBlob);
+      };
+      mediaRecorder.onerror = () => {
+        if (recordingId !== sessionIdRef.current) return;
+        setErrorMsg("Во время записи произошла ошибка. Попробуйте записать образец ещё раз.");
+        cleanupSession();
       };
 
       mediaRecorder.start(200);
+      if (recordingId !== sessionIdRef.current) {
+        mediaRecorder.stop();
+        stream.getTracks().forEach((track) => track.stop());
+        return;
+      }
+      setIsStartingRecording(false);
+      recordingStartRef.current = false;
       setIsRecording(true);
-      setRecordDuration(0);
+      if (shouldRestoreRecordingFocusRef.current) {
+        window.requestAnimationFrame(() => stopRecordingButtonRef.current?.focus());
+        shouldRestoreRecordingFocusRef.current = false;
+      }
 
       timerIntervalRef.current = window.setInterval(() => {
         setRecordDuration((prev) => prev + 1);
       }, 1000);
-    } catch (err: any) {
+    } catch (err: unknown) {
+      if (recordingId !== sessionIdRef.current) return;
       console.error("Recording error:", err);
-      setErrorMsg(
-        err.message || "Не удалось получить доступ к микрофону. Проверьте разрешения в браузере."
-      );
+      const errorName = err instanceof DOMException ? err.name : "";
+      if (errorName === "NotAllowedError" || errorName === "PermissionDeniedError") {
+        setErrorMsg("Нет доступа к микрофону. Разрешите его использование в настройках браузера.");
+      } else if (errorName === "NotFoundError") {
+        setErrorMsg("Микрофон не найден. Подключите устройство и попробуйте ещё раз.");
+      } else if (errorName === "NotReadableError") {
+        setErrorMsg("Не удалось открыть микрофон. Проверьте, не использует ли его другое приложение.");
+      } else if (errorName === "NotSupportedError") {
+        setErrorMsg("Браузер не поддерживает подходящий формат записи аудио.");
+      } else {
+        setErrorMsg("Не удалось начать запись. Проверьте микрофон и разрешение в браузере.");
+      }
+      cleanupSession();
     }
   };
 
   const stopRecording = () => {
-    if (mediaRecorderRef.current && isRecording) {
-      mediaRecorderRef.current.stop();
+    const recorder = mediaRecorderRef.current;
+    if (!recorder || recorder.state === "inactive") return;
+    if (timerIntervalRef.current !== null) {
+      clearInterval(timerIntervalRef.current);
+      timerIntervalRef.current = null;
     }
-    cleanupStream();
+    recordingStartRef.current = false;
+    setIsStartingRecording(false);
+    try {
+      recorder.stop();
+    } catch {
+      cleanupSession();
+      setErrorMsg("Не удалось завершить запись. Попробуйте ещё раз.");
+    }
+    streamRef.current?.getTracks().forEach((track) => track.stop());
+    streamRef.current = null;
+    mediaRecorderRef.current = null;
   };
 
   const togglePreviewPlay = () => {
@@ -253,13 +499,19 @@ export function AddVoiceModal({
       setIsPlayingPreview(false);
     } else {
       previewAudioRef.current.currentTime = 0;
-      previewAudioRef.current.play().catch(console.error);
+      const previewId = sessionIdRef.current;
+      previewAudioRef.current.play().catch(() => {
+        if (previewId !== sessionIdRef.current) return;
+        setIsPlayingPreview(false);
+        setErrorMsg("Не удалось воспроизвести этот аудиофайл в браузере.");
+      });
       setIsPlayingPreview(true);
     }
   };
 
   // Analyze voice with Gemini and save
   const handleAnalyzeAndSave = async () => {
+    if (analysisControllerRef.current) return;
     if (!audioBase64) {
       setErrorMsg(
         activeTab === "upload"
@@ -271,18 +523,23 @@ export function AddVoiceModal({
 
     setIsAnalyzing(true);
     setErrorMsg(null);
+    const analysisId = sessionIdRef.current;
+    const controller = new AbortController();
+    analysisControllerRef.current = controller;
 
     try {
       const response = await fetch("/api/analyze-voice", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          audioBase64,
+          audioBase64: audioBase64.includes(",") ? audioBase64.slice(audioBase64.indexOf(",") + 1) : audioBase64,
           mimeType: mimeType || audioBlob?.type || "audio/mp3",
         }),
+        signal: controller.signal,
       });
 
       const data = await response.json();
+      if (analysisId !== sessionIdRef.current || !isOpen) return;
       if (!response.ok || !data.analysis) {
         throw new Error(data.error || "Не удалось проанализировать аудио.");
       }
@@ -293,10 +550,10 @@ export function AddVoiceModal({
         id: editingProfile?.id || `user-voice-${Date.now()}`,
         name: voiceName.trim() || (activeTab === "upload" ? "Голос начальника" : "Мой голос"),
         role: voiceRole.trim() || "Озвучка продуктов ИТ",
-        source: activeTab,
+        source: sampleSourceRef.current || activeTab,
         fileName: fileName || undefined,
         audioBase64,
-        audioUrl: audioUrl || undefined,
+        audioUrl: undefined,
         createdAt: Date.now(),
         duration: recordDuration,
         analysis: data.analysis,
@@ -304,11 +561,14 @@ export function AddVoiceModal({
 
       onSaveProfile(newProfile);
       setIsAnalyzing(false);
-      onClose();
-    } catch (err: any) {
+      closeModal();
+    } catch (err: unknown) {
+      if (analysisId !== sessionIdRef.current || (err instanceof DOMException && err.name === "AbortError")) return;
       console.error("Voice analysis error:", err);
-      setErrorMsg(err.message || "Ошибка при анализе тембра голоса.");
+      setErrorMsg(err instanceof Error ? err.message : "Ошибка при анализе тембра голоса.");
       setIsAnalyzing(false);
+    } finally {
+      if (analysisControllerRef.current === controller) analysisControllerRef.current = null;
     }
   };
 
@@ -323,7 +583,12 @@ export function AddVoiceModal({
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm animate-fade-in">
       <div
+        ref={modalRef}
         id="add-voice-modal-content"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="add-voice-modal-title"
+        tabIndex={-1}
         className="w-full max-w-lg bg-white rounded-2xl shadow-2xl border border-slate-200 overflow-hidden flex flex-col max-h-[92vh]"
       >
         {/* Modal Header */}
@@ -333,7 +598,7 @@ export function AddVoiceModal({
               <Briefcase className="w-4 h-4" />
             </div>
             <div>
-              <h3 className="text-base font-bold text-slate-900">
+              <h3 id="add-voice-modal-title" className="text-base font-bold text-slate-900">
                 Добавление голоса для ИТ-продуктов
               </h3>
               <p className="text-[11px] text-slate-500">
@@ -343,7 +608,8 @@ export function AddVoiceModal({
           </div>
           <button
             type="button"
-            onClick={onClose}
+            onClick={closeModal}
+            aria-label="Закрыть окно"
             className="p-1 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 transition-colors cursor-pointer"
           >
             <X className="w-5 h-5" />
@@ -354,7 +620,7 @@ export function AddVoiceModal({
         <div className="px-5 pt-3 border-b border-slate-100 flex gap-2">
           <button
             type="button"
-            onClick={() => setActiveTab("upload")}
+            onClick={() => changeActiveTab("upload")}
             className={`pb-2.5 px-3 text-xs font-semibold border-b-2 transition-colors flex items-center gap-1.5 cursor-pointer ${
               activeTab === "upload"
                 ? "border-indigo-600 text-indigo-700"
@@ -366,7 +632,7 @@ export function AddVoiceModal({
           </button>
           <button
             type="button"
-            onClick={() => setActiveTab("microphone")}
+            onClick={() => changeActiveTab("microphone")}
             className={`pb-2.5 px-3 text-xs font-semibold border-b-2 transition-colors flex items-center gap-1.5 cursor-pointer ${
               activeTab === "microphone"
                 ? "border-indigo-600 text-indigo-700"
@@ -381,7 +647,7 @@ export function AddVoiceModal({
         {/* Modal Body */}
         <div className="p-5 space-y-4 overflow-y-auto">
           {errorMsg && (
-            <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs flex items-start gap-2">
+            <div role="alert" className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs flex items-start gap-2">
               <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
               <span>{errorMsg}</span>
             </div>
@@ -394,6 +660,15 @@ export function AddVoiceModal({
                 onDragOver={handleDragOver}
                 onDrop={handleDrop}
                 onClick={() => fileInputRef.current?.click()}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter" || event.key === " ") {
+                    event.preventDefault();
+                    fileInputRef.current?.click();
+                  }
+                }}
+                role="button"
+                tabIndex={0}
+                aria-label="Выбрать аудиофайл"
                 className="p-6 rounded-2xl border-2 border-dashed border-indigo-200 hover:border-indigo-400 bg-indigo-50/40 hover:bg-indigo-50/70 transition-all text-center cursor-pointer flex flex-col items-center justify-center gap-2"
               >
                 <div className="w-12 h-12 rounded-full bg-white shadow-xs text-indigo-600 flex items-center justify-center">
@@ -489,15 +764,18 @@ export function AddVoiceModal({
                   {!isRecording ? (
                     <button
                       type="button"
+                      id="add-voice-start-recording"
                       onClick={startRecording}
+                      aria-disabled={isStartingRecording}
                       className="px-5 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-semibold text-xs flex items-center gap-2 shadow-xs transition-colors cursor-pointer"
                     >
                       <Mic className="w-4 h-4" />
-                      <span>{audioUrl ? "Записать заново" : "Начать запись"}</span>
+                      <span>{isStartingRecording ? "Подключение к микрофону..." : audioUrl ? "Записать заново" : "Начать запись"}</span>
                     </button>
                   ) : (
                     <button
                       type="button"
+                      ref={stopRecordingButtonRef}
                       onClick={stopRecording}
                       className="px-5 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-900 text-white font-semibold text-xs flex items-center gap-2 shadow-xs transition-colors cursor-pointer animate-pulse"
                     >
@@ -617,7 +895,7 @@ export function AddVoiceModal({
         <div className="px-5 py-3 border-t border-slate-100 bg-slate-50 flex items-center justify-between">
           <button
             type="button"
-            onClick={onClose}
+            onClick={closeModal}
             className="px-3.5 py-2 text-xs font-semibold text-slate-600 hover:text-slate-800 transition-colors cursor-pointer"
           >
             Отмена
@@ -625,7 +903,8 @@ export function AddVoiceModal({
 
           <button
             type="button"
-            disabled={!audioBase64 || isAnalyzing}
+            disabled={!audioBase64}
+            aria-disabled={isAnalyzing}
             onClick={handleAnalyzeAndSave}
             className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white font-semibold text-xs flex items-center gap-2 shadow-xs transition-colors cursor-pointer"
           >
