@@ -1,6 +1,17 @@
 import { useState, useRef, useEffect, useCallback } from "react";
 import { UserVoiceProfile } from "../types";
 import {
+  getVoiceSampleMime,
+  isVoiceAnalysis,
+  MAX_VOICE_SAMPLE_BYTES,
+  normalizeVoiceSampleMime,
+  readVoiceSample,
+  VOICE_SAMPLE_ACCEPT,
+  VOICE_SAMPLE_FORMATS,
+  VOICE_SAMPLE_TOO_LARGE,
+  VOICE_SAMPLE_UNSUPPORTED,
+} from "../voiceAnalysis";
+import {
   Mic,
   Upload,
   Square,
@@ -261,37 +272,46 @@ export function AddVoiceModal({
   };
 
   const processAudioFile = (file: File) => {
-    if (!file.type.startsWith("audio/") && !file.name.match(/\.(mp3|wav|m4a|ogg|aac|flac|webm)$/i)) {
-      setErrorMsg("Пожалуйста, выберите аудиофайл (MP3, WAV, M4A, OGG, AAC или WEBM).");
+    if (file.size === 0) {
+      setErrorMsg("Выбранный аудиофайл пуст. Выберите файл с записью.");
       return;
     }
-
-    // Check size (< 20MB)
-    if (file.size > 20 * 1024 * 1024) {
-      setErrorMsg("Размер файла не должен превышать 20 МБ.");
+    if (file.size > MAX_VOICE_SAMPLE_BYTES) {
+      setErrorMsg(VOICE_SAMPLE_TOO_LARGE);
       return;
     }
+    const sampleMime = getVoiceSampleMime(file.type, file.name);
+    if (!sampleMime) {
+      setErrorMsg(VOICE_SAMPLE_UNSUPPORTED);
+      return;
+    }
+    const sampleMimeForPreview = normalizeVoiceSampleMime(file.type) ? file.type : sampleMime;
+    const previewBlob = file.type === sampleMimeForPreview ? file : new Blob([file], { type: sampleMimeForPreview });
 
     cleanupSession();
     const sampleId = sessionIdRef.current;
     setErrorMsg(null);
     setFileName(file.name);
     setFileSizeStr((file.size / (1024 * 1024)).toFixed(2) + " MB");
-    setMimeType(file.type || "audio/mpeg");
+    setMimeType(sampleMimeForPreview);
     sampleSourceRef.current = "upload";
     setAnalysisResult(null);
     setAudioBase64(null);
     setRecordDuration(0);
 
-    const blobUrl = URL.createObjectURL(file);
+    const blobUrl = URL.createObjectURL(previewBlob);
     replaceSampleUrl(blobUrl);
-    setAudioBlob(file);
+    setAudioBlob(previewBlob);
 
     const reader = new FileReader();
     fileReaderRef.current = reader;
     reader.onload = () => {
       if (sampleId !== sessionIdRef.current) return;
-      setAudioBase64(typeof reader.result === "string" ? reader.result : null);
+      setAudioBase64(
+        typeof reader.result === "string"
+          ? reader.result.replace(/^data:[^,]*;base64,/i, `data:${sampleMimeForPreview};base64,`)
+          : null
+      );
     };
     reader.onerror = () => {
       if (sampleId === sessionIdRef.current) {
@@ -410,7 +430,26 @@ export function AddVoiceModal({
           setErrorMsg("Запись не содержит аудио. Попробуйте записать образец ещё раз.");
           return;
         }
-        setMimeType(actualMime);
+        if (finalBlob.size > MAX_VOICE_SAMPLE_BYTES) {
+          setAudioBlob(null);
+          setAudioUrl(null);
+          setAudioBase64(null);
+          setFileName(null);
+          setFileSizeStr(null);
+          setErrorMsg(VOICE_SAMPLE_TOO_LARGE);
+          return;
+        }
+        const canonicalMime = normalizeVoiceSampleMime(actualMime);
+        if (!canonicalMime) {
+          setAudioBlob(null);
+          setAudioUrl(null);
+          setAudioBase64(null);
+          setFileName(null);
+          setFileSizeStr(null);
+          setErrorMsg(VOICE_SAMPLE_UNSUPPORTED);
+          return;
+        }
+        setMimeType(canonicalMime);
         sampleSourceRef.current = "microphone";
         setAudioBlob(finalBlob);
         const url = URL.createObjectURL(finalBlob);
@@ -422,7 +461,11 @@ export function AddVoiceModal({
         fileReaderRef.current = reader;
         reader.onload = () => {
           if (recordingId === sessionIdRef.current) {
-            setAudioBase64(typeof reader.result === "string" ? reader.result : null);
+            setAudioBase64(
+              typeof reader.result === "string"
+                ? reader.result.replace(/^data:[^,]*;base64,/i, `data:${actualMime};base64,`)
+                : null
+            );
           }
         };
         reader.onerror = () => {
@@ -512,12 +555,25 @@ export function AddVoiceModal({
   // Analyze voice with Gemini and save
   const handleAnalyzeAndSave = async () => {
     if (analysisControllerRef.current) return;
-    if (!audioBase64) {
+    const sample = readVoiceSample(audioBase64);
+    if (!audioBase64 || !sample) {
       setErrorMsg(
         activeTab === "upload"
           ? "Пожалуйста, загрузите аудиофайл с голосом."
           : "Сначала запишите образец речи с микрофона."
       );
+      return;
+    }
+    if (sample.byteLength > MAX_VOICE_SAMPLE_BYTES) {
+      setErrorMsg(VOICE_SAMPLE_TOO_LARGE);
+      return;
+    }
+    const canonicalMime =
+      normalizeVoiceSampleMime(sample.mimeType) ||
+      normalizeVoiceSampleMime(mimeType) ||
+      normalizeVoiceSampleMime(audioBlob?.type || "");
+    if (!canonicalMime) {
+      setErrorMsg(VOICE_SAMPLE_UNSUPPORTED);
       return;
     }
 
@@ -532,19 +588,45 @@ export function AddVoiceModal({
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          audioBase64: audioBase64.includes(",") ? audioBase64.slice(audioBase64.indexOf(",") + 1) : audioBase64,
-          mimeType: mimeType || audioBlob?.type || "audio/mp3",
+          audioBase64: sample.base64,
+          mimeType: canonicalMime,
         }),
         signal: controller.signal,
       });
 
-      const data = await response.json();
+      if (response.status === 413) {
+        throw new Error(VOICE_SAMPLE_TOO_LARGE);
+      }
+      let responseText: string;
+      try {
+        responseText = await response.text();
+      } catch (bodyError) {
+        if (bodyError instanceof DOMException && bodyError.name === "AbortError") throw bodyError;
+        throw new Error("Не удалось прочитать ответ сервиса анализа. Попробуйте ещё раз.");
+      }
+      let data: unknown = null;
+      try {
+        data = responseText ? JSON.parse(responseText) : null;
+      } catch {
+        data = null;
+      }
       if (analysisId !== sessionIdRef.current || !isOpen) return;
-      if (!response.ok || !data.analysis) {
-        throw new Error(data.error || "Не удалось проанализировать аудио.");
+      const responseData = data && typeof data === "object" ? data as Record<string, unknown> : null;
+      if (!response.ok) {
+        if (responseData?.missingKey === true) throw new Error("На сервере не настроен ключ Gemini. Обратитесь к администратору приложения.");
+        const contentType = response.headers.get("content-type") || "";
+        const hasJsonError = /(?:application\/json|\+json)/i.test(contentType) &&
+          typeof responseData?.error === "string" && responseData.error.trim().length > 0;
+        if (hasJsonError) throw new Error((responseData.error as string).trim());
+        if (response.status === 429) throw new Error("Сервис анализа перегружен. Подождите немного и попробуйте ещё раз.");
+        if (response.status >= 500) throw new Error("Сервис анализа временно недоступен. Попробуйте позже.");
+        throw new Error("Не удалось проанализировать аудио. Проверьте файл и попробуйте ещё раз.");
+      }
+      if (!responseData || responseData.success !== true || !isVoiceAnalysis(responseData.analysis)) {
+        throw new Error("Сервис анализа вернул неполные данные. Попробуйте ещё раз.");
       }
 
-      setAnalysisResult(data.analysis);
+      setAnalysisResult(responseData.analysis);
 
       const newProfile: UserVoiceProfile = {
         id: editingProfile?.id || `user-voice-${Date.now()}`,
@@ -556,7 +638,7 @@ export function AddVoiceModal({
         audioUrl: undefined,
         createdAt: Date.now(),
         duration: recordDuration,
-        analysis: data.analysis,
+        analysis: responseData.analysis,
       };
 
       onSaveProfile(newProfile);
@@ -565,7 +647,12 @@ export function AddVoiceModal({
     } catch (err: unknown) {
       if (analysisId !== sessionIdRef.current || (err instanceof DOMException && err.name === "AbortError")) return;
       console.error("Voice analysis error:", err);
-      setErrorMsg(err instanceof Error ? err.message : "Ошибка при анализе тембра голоса.");
+      const message = err instanceof Error && !(err instanceof TypeError) ? err.message : "";
+      setErrorMsg(
+        message
+          ? message
+          : "Не удалось связаться с сервисом анализа. Проверьте подключение и попробуйте ещё раз."
+      );
       setIsAnalyzing(false);
     } finally {
       if (analysisControllerRef.current === controller) analysisControllerRef.current = null;
@@ -679,13 +766,13 @@ export function AddVoiceModal({
                     Перетащите аудиофайл начальника сюда
                   </p>
                   <p className="text-xs text-slate-500 mt-0.5">
-                    или нажмите для выбора (MP3, WAV, M4A, OGG до 20 МБ)
+                    или нажмите для выбора ({VOICE_SAMPLE_FORMATS} до {MAX_VOICE_SAMPLE_BYTES / (1024 * 1024)} МБ)
                   </p>
                 </div>
                 <input
                   ref={fileInputRef}
                   type="file"
-                  accept="audio/*,.mp3,.wav,.m4a,.ogg,.aac,.webm"
+                  accept={VOICE_SAMPLE_ACCEPT}
                   onChange={handleFileChange}
                   className="hidden"
                 />

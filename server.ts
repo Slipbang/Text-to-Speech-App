@@ -1,14 +1,21 @@
-import express from "express";
+import express, { type ErrorRequestHandler, type RequestHandler } from "express";
 import path from "path";
 import crypto from "crypto";
 import { createServer as createViteServer } from "vite";
-import { GoogleGenAI, Modality } from "@google/genai";
+import { ApiError, GoogleGenAI, Modality } from "@google/genai";
 import "dotenv/config";
+import {
+  isVoiceAnalysis,
+  MAX_VOICE_SAMPLE_BYTES,
+  normalizeVoiceSampleMime,
+  readVoiceSample,
+  voiceAnalysisSchema,
+  VOICE_SAMPLE_TOO_LARGE,
+  VOICE_SAMPLE_UNSUPPORTED,
+} from "./src/voiceAnalysis";
 
 const app = express();
 const PORT = 3000;
-
-app.use(express.json({ limit: "25mb" }));
 
 // In-memory cache for synthesized audio to eliminate redundant Gemini API requests and avoid rate limits
 interface CachedAudio {
@@ -158,113 +165,98 @@ app.get("/api/config", (req, res) => {
   });
 });
 
-// Voice analysis endpoint for custom recorded voice cloning
-app.post("/api/analyze-voice", async (req, res) => {
-  try {
-    const { audioBase64, mimeType = "audio/webm" } = req.body;
+const analysisJson = express.json({
+  // Allow the encoded sample plus room for the Data URL prefix and JSON envelope.
+  limit: 4 * Math.ceil(MAX_VOICE_SAMPLE_BYTES / 3) + 4096,
+});
 
-    if (!audioBase64 || typeof audioBase64 !== "string") {
-      return res.status(400).json({ error: "audioBase64 is required." });
-    }
+const handleAnalysisBodyError: ErrorRequestHandler = (error, _req, res, next) => {
+  if (error.status === 413) {
+    res.status(413).json({ error: VOICE_SAMPLE_TOO_LARGE });
+  } else if (error.status >= 400 && error.status < 500 && !res.headersSent) {
+    res.status(error.status).json({ error: "Не удалось прочитать запрос с образцом. Загрузите аудио ещё раз." });
+  } else {
+    next(error);
+  }
+};
 
-    const apiKey = process.env.GEMINI_API_KEY;
-    if (!apiKey) {
-      return res.status(503).json({
-        error: "GEMINI_API_KEY is not configured.",
-        missingKey: true,
-      });
-    }
+const analyzeVoice: RequestHandler = async (req, res) => {
+  const { audioBase64, mimeType } = req.body ?? {};
+  const sample = readVoiceSample(audioBase64);
+  if (!sample) {
+    return res.status(400).json({ error: "Не удалось прочитать аудиообразец. Загрузите файл ещё раз." });
+  }
+  if (sample.byteLength > MAX_VOICE_SAMPLE_BYTES) {
+    return res.status(413).json({ error: VOICE_SAMPLE_TOO_LARGE });
+  }
 
-    const cleanBase64 = audioBase64.replace(/^data:[^;]+;base64,/, "");
-    let cleanMime = mimeType.split(";")[0].trim().toLowerCase();
-    if (cleanMime === "audio/x-wav") cleanMime = "audio/wav";
-    if (cleanMime === "audio/m4a" || cleanMime === "audio/x-m4a") cleanMime = "audio/aac";
-    if (!cleanMime.startsWith("audio/")) cleanMime = "audio/mp3";
+  const cleanMime = normalizeVoiceSampleMime(mimeType === undefined ? (sample.mimeType ?? "audio/webm") : mimeType);
+  if (!cleanMime || (sample.mimeType && normalizeVoiceSampleMime(sample.mimeType) !== cleanMime)) {
+    return res.status(415).json({ error: VOICE_SAMPLE_UNSUPPORTED });
+  }
 
-    const ai = new GoogleGenAI({
-      apiKey,
-      httpOptions: { headers: { "User-Agent": "aistudio-build" } },
-    });
+  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  if (!apiKey) {
+    return res.status(503).json({ error: "Анализ голоса недоступен. На сервере не настроен ключ Gemini.", missingKey: true });
+  }
 
-    try {
-      const prompt = `Listen attentively to this voice sample (e.g. boss, team lead, colleague, or presenter voice) intended for voiceovers of IT company products, software tutorials, and feature demos.
+  const prompt = `Listen attentively to this voice sample intended for voiceovers of IT company products, software tutorials, and feature demos.
 Analyze this person's voice characteristics so that a speech synthesis model can emulate their voice in a friendly, clear, informative product presentation tone.
 Determine:
 1. Gender (Female, Male, or Neutral)
 2. Timbre (e.g. warm, resonant, authoritative, friendly, calm, velvety, crisp)
 3. Pitch (e.g. alto, mezzo-soprano, soprano, baritone, bass, tenor)
 4. Accent & Pace (e.g. Russian native, calm measured, business friendly)
-5. Closest Gemini voice model to use as acoustic base (choose strictly from: Kore, Puck, Charon, Fenrir, Aoede, Zephyr)
+5. Closest Gemini voice model to use as acoustic base (choose strictly from: ${voiceAnalysisSchema.properties.closestVoice.enum.join(", ")})
 6. A concise directorial prompt for the TTS engine to sound just like this speaker in an informative, friendly IT product context (e.g. "Speak with the friendly, authoritative Russian male voice of a tech leader, warm baritone timbre, clear articulate pacing, and approachable executive delivery.").
 
-Return ONLY valid JSON in this exact structure:
-{
-  "gender": "Male",
-  "timbre": "Warm and confident baritone",
-  "pitch": "Baritone",
-  "accent": "Russian native, articulate business pace",
-  "closestVoice": "Charon",
-  "mimicPrompt": "Speak with the friendly, authoritative Russian male voice of a tech leader, warm baritone timbre, and clear informative pacing."
-}`;
+Return valid JSON matching the response schema with all fields filled in.`;
 
-      const analysisResponse = await ai.models.generateContent({
-        model: "gemini-3.8-flash",
-        contents: [
-          {
-            role: "user",
-            parts: [
-              {
-                inlineData: {
-                  mimeType: cleanMime,
-                  data: cleanBase64,
-                },
-              },
-              { text: prompt },
-            ],
-          },
-        ],
-        config: {
-          responseMimeType: "application/json",
-        },
-      });
-
-      const jsonText = analysisResponse.text?.trim() || "{}";
-      const parsed = JSON.parse(jsonText);
-
-      const validVoices = ["Kore", "Puck", "Charon", "Fenrir", "Aoede", "Zephyr"];
-      const closestVoice = validVoices.includes(parsed.closestVoice) ? parsed.closestVoice : "Charon";
-
-      return res.json({
-        success: true,
-        analysis: {
-          gender: parsed.gender || "Male",
-          timbre: parsed.timbre || "Warm & Informative",
-          pitch: parsed.pitch || "Natural Pitch",
-          accent: parsed.accent || "Russian native, clear diction",
-          closestVoice,
-          mimicPrompt: parsed.mimicPrompt || `Speak in a clear, friendly, and informative product voice matching ${closestVoice}.`,
-        },
-      });
-    } catch (analysisErr) {
-      console.warn("Gemini voice analysis fallback:", analysisErr);
-      // Sensible fallback so user voice profile can still be created smoothly
-      return res.json({
-        success: true,
-        analysis: {
-          gender: "Male",
-          timbre: "Warm & Informative Lead",
-          pitch: "Baritone",
-          accent: "Russian native business tone",
-          closestVoice: "Charon",
-          mimicPrompt: "Speak with a confident, friendly, and clear Russian male voice suited for IT product presentations.",
-        },
-      });
+  let result: string | undefined;
+  try {
+    const ai = new GoogleGenAI({
+      apiKey,
+      httpOptions: { headers: { "User-Agent": "aistudio-build" } },
+    });
+    const response = await ai.models.generateContent({
+      model: "gemini-3.8-flash",
+      contents: [{ role: "user", parts: [
+        { inlineData: { mimeType: cleanMime, data: sample.base64 } },
+        { text: prompt },
+      ] }],
+      config: { responseMimeType: "application/json", responseJsonSchema: voiceAnalysisSchema },
+    });
+    result = response.text;
+  } catch (error) {
+    const status = error instanceof ApiError ? error.status : undefined;
+    console.warn("Gemini voice analysis request failed", status ?? "without an HTTP status");
+    if (status === 400) {
+      return res.status(400).json({ error: "Gemini отклонил аудиообразец. Попробуйте другой файл или запись." });
     }
-  } catch (error: any) {
-    console.error("Analyze voice error:", error);
-    return res.status(500).json({ error: error?.message || "Failed to analyze voice sample." });
+    if (status === 429) {
+      return res.status(429).json({ error: "Лимит запросов Gemini исчерпан. Попробуйте позже." });
+    }
+    if (status === 413) {
+      return res.status(413).json({ error: VOICE_SAMPLE_TOO_LARGE });
+    }
+    return res.status(502).json({ error: "Gemini сейчас не может проанализировать голос. Попробуйте позже." });
   }
-});
+
+  let analysis: unknown;
+  try {
+    analysis = result ? JSON.parse(result) : null;
+  } catch {
+    return res.status(502).json({ error: "Gemini вернул ответ в неверном формате. Повторите анализ." });
+  }
+  if (!isVoiceAnalysis(analysis)) {
+    return res.status(502).json({ error: "Gemini вернул пустой или неполный анализ. Повторите попытку." });
+  }
+  return res.json({ success: true, analysis });
+};
+
+app.post("/api/analyze-voice", analysisJson, analyzeVoice, handleAnalysisBodyError);
+
+app.use(express.json({ limit: "25mb" }));
 
 // Vocal burst and pause tag replacements for natural speech synthesis
 const VOCAL_BURSTS_MAP: Record<string, string> = {
