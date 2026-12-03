@@ -13,6 +13,7 @@ import {
   VOICE_SAMPLE_TOO_LARGE,
   VOICE_SAMPLE_UNSUPPORTED,
 } from "./src/voiceAnalysis.ts";
+import { prepareSpeechText } from "./src/speechTags.ts";
 
 const app = express();
 const PORT = 3000;
@@ -333,56 +334,6 @@ app.post("/api/analyze-voice", analysisJson, analyzeVoice, handleAnalysisBodyErr
 
 app.use(express.json({ limit: "25mb" }));
 
-// Vocal burst and pause tag replacements for natural speech synthesis
-const VOCAL_BURSTS_MAP: Record<string, string> = {
-  "смех": "<laugh>",
-  "смешок": "<laugh>",
-  "вздох": "<sigh>",
-  "вдох": "<breath>",
-  "кашель": "<cough>",
-  "покашливание": "<cough>",
-  "пауза": "... ",
-  "короткая пауза": ", ",
-  "длинная пауза": "... ... ",
-};
-
-// Emotion and delivery style directives
-const EMOTIONS_STYLE_MAP: Record<string, string> = {
-  "радостно": "joyful, cheerful, and bright smiling delivery",
-  "радость": "joyful, cheerful delivery",
-  "весело": "upbeat, happy, and enthusiastic delivery",
-  "грустно": "gentle, melancholic, and solemn tone",
-  "печально": "somber and sorrowful delivery",
-  "злость": "firm, intense, and sharp tone",
-  "сердито": "irritated, sharp, and strict tone",
-  "удивление": "surprised, amazed, with an astonished inflection",
-  "удивленно": "astonished and wondering tone",
-  "нежно": "gentle, tender, with warm soft affection",
-  "мягко": "softly and reassuringly",
-  "иронично": "ironic, sarcastic tone with a subtle smirk",
-  "саркастично": "wry, sarcastic, playful irony",
-  "бодро": "energetic, lively, and dynamic pace",
-  "энергично": "energetic, spirited, and vibrant delivery",
-  "спокойно": "calm, steady, and reassuring tone",
-  "уверенно": "confident, authoritative, and assured executive tone",
-  "воодушевленно": "inspiring, enthusiastic, and uplifted delivery",
-  "задумчиво": "thoughtful, reflective, and contemplative cadence",
-  "с гордостью": "proud, dignified, and pleased tone",
-  "с улыбкой": "warm smiling delivery with audible good mood",
-  "разговорный тон": "casual, relaxed, everyday natural conversational pace",
-  "разговорно": "casual and natural conversational cadence",
-  "профессиональный тон": "crisp, formal, articulate, and authoritative business clarity",
-  "деловой": "formal, concise, and professional tone",
-  "официально": "formal, authoritative, and dignified delivery",
-  "шёпот": "whispering quietly with an intimate soft breathy voice",
-  "шепот": "whispering quietly with an intimate soft breathy voice",
-  "шепотом": "whispering quietly with an intimate soft breathy voice",
-  "громче": "noticeably louder with confident, projected volume",
-  "тише": "noticeably quieter, gentle, and understated volume",
-  "быстрее": "brisk and rapid tempo, fast energetic pace",
-  "медленнее": "slow, deliberate, measured pacing",
-};
-
 interface SpeechPart {
   text: string;
   speechMetadata: {
@@ -396,32 +347,9 @@ function processScriptForConsistentPitch(
   pitchMode: string = "stable",
   pitchLock: boolean = true
 ): SpeechPart[] {
-  const emotionNotes: string[] = [];
-
-  // Match bracketed or curly content: [tag] or {tag}
-  const tagRegex = /[\[\{]([^\]\}]+)[\]\}]/g;
-
-  let text = rawText.replace(tagRegex, (_match, inner) => {
-    const key = inner.trim().toLowerCase();
-
-    // 1. Known pause or sound effect: replace with inline acoustic tag
-    if (Object.prototype.hasOwnProperty.call(VOCAL_BURSTS_MAP, key)) {
-      return VOCAL_BURSTS_MAP[key];
-    }
-
-    // 2. Known emotional or delivery nuance: record for speechMetadata.style
-    if (Object.prototype.hasOwnProperty.call(EMOTIONS_STYLE_MAP, key)) {
-      emotionNotes.push(EMOTIONS_STYLE_MAP[key]);
-      return " ";
-    }
-
-    // 3. CRITICAL: If it is NOT a known voice tag (e.g. [Регистрация], [ИНН], {токен}, [1], [Спам]),
-    // DO NOT DELETE IT! Keep the inner text so user words are 100% preserved!
-    return ` ${inner} `;
-  });
-
-  // Clean extra spaces, but keep all punctuation and words intact
-  text = text.replace(/\s+/g, " ").trim();
+  const prepared = prepareSpeechText(rawText, "gemini");
+  const emotionNotes = prepared.emotionNotes;
+  let text = prepared.text;
 
   // If text is somehow empty, fall back
   if (!text) {

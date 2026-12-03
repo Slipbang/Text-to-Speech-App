@@ -14,7 +14,7 @@ import {
   Briefcase,
   FileAudio,
 } from "lucide-react";
-import { useState, useRef } from "react";
+import { useState, useRef, useEffect, useCallback } from "react";
 
 interface VoiceSelectorProps {
   selectedVoice: string;
@@ -22,6 +22,8 @@ interface VoiceSelectorProps {
   userVoiceProfiles: UserVoiceProfile[];
   onOpenVoiceModal: (profile?: UserVoiceProfile) => void;
   onDeleteProfile: (id: string) => void;
+  stopNonce?: number;
+  onSamplePlayStart?: () => void;
 }
 
 export function VoiceSelector({
@@ -30,27 +32,104 @@ export function VoiceSelector({
   userVoiceProfiles,
   onOpenVoiceModal,
   onDeleteProfile,
+  stopNonce = 0,
+  onSamplePlayStart,
 }: VoiceSelectorProps) {
   const [playingProfileId, setPlayingProfileId] = useState<string | null>(null);
   const sampleAudioRef = useRef<HTMLAudioElement | null>(null);
-  const [currentSampleUrl, setCurrentSampleUrl] = useState<string | null>(null);
+  const sampleAttemptRef = useRef(0);
+  const pendingProfileIdRef = useRef<string | null>(null);
+  const isSwitchingSampleRef = useRef(false);
+  const lastStopNonceRef = useRef(stopNonce);
+
+  const stopSample = useCallback(() => {
+    sampleAttemptRef.current += 1;
+    pendingProfileIdRef.current = null;
+    const audio = sampleAudioRef.current;
+    if (audio) {
+      audio.pause();
+      audio.currentTime = 0;
+    }
+    setPlayingProfileId(null);
+  }, []);
+
+  useEffect(() => {
+    if (stopNonce === lastStopNonceRef.current) return;
+    lastStopNonceRef.current = stopNonce;
+    stopSample();
+  }, [stopNonce, stopSample]);
+
+  useEffect(() => {
+    if (!playingProfileId) return;
+    const active = userVoiceProfiles.find((profile) => profile.id === playingProfileId);
+    if (!active?.audioBase64) {
+      stopSample();
+    }
+  }, [userVoiceProfiles, playingProfileId, stopSample]);
+
+  useEffect(() => () => {
+    stopSample();
+    if (sampleAudioRef.current) {
+      sampleAudioRef.current.removeAttribute("src");
+      sampleAudioRef.current.load();
+    }
+  }, [stopSample]);
 
   const togglePlaySample = (e: React.MouseEvent, profile: UserVoiceProfile) => {
     e.stopPropagation();
     if (!profile.audioBase64) return;
 
     if (playingProfileId === profile.id) {
-      sampleAudioRef.current?.pause();
-      setPlayingProfileId(null);
-    } else {
-      setCurrentSampleUrl(profile.audioBase64);
-      setPlayingProfileId(profile.id);
-      setTimeout(() => {
-        if (sampleAudioRef.current) {
-          sampleAudioRef.current.currentTime = 0;
-          sampleAudioRef.current.play().catch(console.error);
+      stopSample();
+      return;
+    }
+
+    onSamplePlayStart?.();
+    const audio = sampleAudioRef.current;
+    if (!audio) return;
+
+    const attempt = ++sampleAttemptRef.current;
+    pendingProfileIdRef.current = profile.id;
+    isSwitchingSampleRef.current = true;
+    audio.pause();
+    if (audio.getAttribute("src") !== profile.audioBase64) {
+      audio.src = profile.audioBase64;
+      audio.load();
+    }
+    audio.currentTime = 0;
+    isSwitchingSampleRef.current = false;
+    setPlayingProfileId(null);
+
+    let playResult: Promise<void> | undefined;
+    try {
+      playResult = audio.play();
+    } catch {
+      if (sampleAttemptRef.current === attempt) {
+        pendingProfileIdRef.current = null;
+        setPlayingProfileId(null);
+      }
+      return;
+    }
+
+    if (playResult && typeof playResult.then === "function") {
+      playResult.then(
+        () => {
+          if (sampleAttemptRef.current === attempt) {
+            setPlayingProfileId(profile.id);
+          }
+        },
+        () => {
+          if (sampleAttemptRef.current === attempt) {
+            pendingProfileIdRef.current = null;
+            if (!audio.paused) {
+              audio.pause();
+            }
+            setPlayingProfileId(null);
+          }
         }
-      }, 50);
+      );
+    } else {
+      setPlayingProfileId(profile.id);
     }
   };
 
@@ -75,14 +154,30 @@ export function VoiceSelector({
       </div>
 
       {/* Hidden audio element for previewing sample audio */}
-      {currentSampleUrl && (
-        <audio
-          ref={sampleAudioRef}
-          src={currentSampleUrl}
-          onEnded={() => setPlayingProfileId(null)}
-          className="hidden"
-        />
-      )}
+      <audio
+        ref={sampleAudioRef}
+        onPlay={() => {
+          if (!isSwitchingSampleRef.current && pendingProfileIdRef.current) {
+            setPlayingProfileId(pendingProfileIdRef.current);
+          }
+        }}
+        onPause={() => {
+          if (!isSwitchingSampleRef.current) {
+            setPlayingProfileId(null);
+          }
+        }}
+        onEnded={() => {
+          sampleAttemptRef.current += 1;
+          pendingProfileIdRef.current = null;
+          setPlayingProfileId(null);
+        }}
+        onError={() => {
+          sampleAttemptRef.current += 1;
+          pendingProfileIdRef.current = null;
+          setPlayingProfileId(null);
+        }}
+        className="hidden"
+      />
 
       {/* Custom Uploaded / Recorded Voices Section */}
       {userVoiceProfiles.length > 0 && (
@@ -146,7 +241,8 @@ export function VoiceSelector({
                         <button
                           type="button"
                           onClick={(e) => togglePlaySample(e, profile)}
-                          title="Прослушать образец"
+                          title={isPlaying ? "Остановить образец" : "Прослушать образец"}
+                          aria-label={isPlaying ? "Остановить образец" : "Прослушать образец"}
                           className="p-1 rounded-md border border-slate-200 bg-white hover:bg-slate-100 text-slate-700 cursor-pointer"
                         >
                           {isPlaying ? (

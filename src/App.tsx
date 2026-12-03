@@ -8,6 +8,7 @@ import { AddVoiceModal } from "./components/AddVoiceModal";
 import { TextHistory } from "./components/TextHistory";
 import { SAMPLE_PRESETS, VOICES, VOICE_STYLES, DEFAULT_TEXT_HISTORY } from "./constants";
 import { TTSHistoryItem, SamplePreset, UserVoiceProfile, TextHistoryItem, VoicePreferences } from "./types";
+import { prepareSpeechText } from "./speechTags";
 import {
   loadClipHistory,
   loadDraft,
@@ -170,8 +171,10 @@ export default function App() {
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [isRateLimited, setIsRateLimited] = useState<boolean>(false);
   const [rateLimitCountdown, setRateLimitCountdown] = useState<number | null>(null);
-  const [currentAudioUrl, setCurrentAudioUrl] = useState<string | null>(null);
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
+  const [playerPlayNonce, setPlayerPlayNonce] = useState<number>(0);
+  const [playerStopNonce, setPlayerStopNonce] = useState<number>(0);
+  const [sampleStopNonce, setSampleStopNonce] = useState<number>(0);
   const [history, setHistory, clipsLoading, clipsError] =
     useAudioStorage("clips", loadClipHistory, saveClipHistory);
   const [activeClipId, setActiveClipId] = useState<string | null>(null);
@@ -188,10 +191,39 @@ export default function App() {
     return () => clearInterval(timer);
   }, [rateLimitCountdown]);
 
-
-  // Web Speech synthesis ref
-  const synthRef = useRef<SpeechSynthesis | null>(null);
+  // Web Speech synthesis & pending TTS request coordination refs
   const utteranceRef = useRef<SpeechSynthesisUtterance | null>(null);
+  const ttsRequestIdRef = useRef<number>(0);
+  const ttsAbortControllerRef = useRef<AbortController | null>(null);
+
+  const getSpeechSynthesis = (): SpeechSynthesis | null => {
+    if (typeof window !== "undefined" && "speechSynthesis" in window && window.speechSynthesis) {
+      return window.speechSynthesis;
+    }
+    return null;
+  };
+
+  const stopSpeechSynthesis = () => {
+    utteranceRef.current = null;
+    getSpeechSynthesis()?.cancel();
+  };
+
+  const invalidatePendingTts = () => {
+    ttsRequestIdRef.current += 1;
+    if (ttsAbortControllerRef.current) {
+      ttsAbortControllerRef.current.abort();
+      ttsAbortControllerRef.current = null;
+    }
+    setIsLoading(false);
+  };
+
+  const stopAllAudioSources = () => {
+    invalidatePendingTts();
+    stopSpeechSynthesis();
+    setSampleStopNonce((n) => n + 1);
+    setPlayerStopNonce((n) => n + 1);
+    setIsPlaying(false);
+  };
 
   // Check server health and API key presence on mount
   useEffect(() => {
@@ -204,9 +236,12 @@ export default function App() {
         setHasServerKey(false);
       });
 
-    if (typeof window !== "undefined" && "speechSynthesis" in window) {
-      synthRef.current = window.speechSynthesis;
-    }
+    return () => {
+      ttsRequestIdRef.current += 1;
+      ttsAbortControllerRef.current?.abort();
+      ttsAbortControllerRef.current = null;
+      stopSpeechSynthesis();
+    };
   }, []);
 
   const handleSaveVoiceProfile = (profile: UserVoiceProfile) => {
@@ -235,6 +270,7 @@ export default function App() {
   };
 
   const handleOpenVoiceModal = (profile?: UserVoiceProfile) => {
+    stopAllAudioSources();
     setEditingVoiceProfile(profile || null);
     setIsVoiceModalOpen(true);
   };
@@ -316,9 +352,7 @@ export default function App() {
   const handleSelectAndSpeakHistoryText = (selectedScript: string) => {
     setText(selectedScript);
     setErrorMessage(null);
-    setTimeout(() => {
-      handleSpeakWithText(selectedScript);
-    }, 50);
+    handleSpeakWithText(selectedScript);
   };
 
   const handleDeleteHistoryItem = (id: string) => {
@@ -388,6 +422,31 @@ export default function App() {
   // Find active profile if custom voice is selected
   const activeCustomProfile = userVoiceProfiles.find((p) => p.id === selectedVoice);
 
+  const speakBrowserText = (rawText: string) => {
+    const synth = getSpeechSynthesis();
+    if (!synth) {
+      throw new Error("Синтез речи не поддерживается в этом браузере.");
+    }
+
+    const cleanText = prepareSpeechText(rawText, "speech").text;
+    const utterance = new SpeechSynthesisUtterance(cleanText);
+    utterance.rate = playbackRate;
+    utteranceRef.current = utterance;
+
+    utterance.onend = () => {
+      if (utteranceRef.current === utterance) {
+        utteranceRef.current = null;
+      }
+    };
+    utterance.onerror = () => {
+      if (utteranceRef.current === utterance) {
+        utteranceRef.current = null;
+      }
+    };
+
+    synth.speak(utterance);
+  };
+
   // Synthesize and Speak
   const handleSpeakWithText = async (overrideText?: string, overrideEngine?: "gemini" | "browser") => {
     const textToSpeak = (overrideText ?? text).trim();
@@ -399,66 +458,17 @@ export default function App() {
     // Auto-save to text history
     saveTextToHistory(textToSpeak);
 
+    // Stop any ongoing playback or pending synthesis before starting a new source
+    stopAllAudioSources();
     setErrorMessage(null);
-    setIsLoading(true);
     setIsRateLimited(false);
     setRateLimitCountdown(null);
-
-    // Stop any ongoing playback
-    if (synthRef.current) {
-      synthRef.current.cancel();
-    }
-    setIsPlaying(false);
 
     const activeEngine = overrideEngine || engine;
 
     if (activeEngine === "browser") {
-      // Browser Web Speech API
       try {
-        if (!synthRef.current) {
-          throw new Error("Синтез речи не поддерживается в этом браузере.");
-        }
-
-        // Convert only recognized voice tags, preserving all user words (e.g. [Регистрация] -> Регистрация)
-        const cleanText = textToSpeak
-          .replace(/[\[\{]([^\]\}]+)[\]\}]/g, (_match, inner) => {
-            const key = inner.trim().toLowerCase();
-            if (key === "пауза" || key === "длинная пауза") return " ... ";
-            if (key === "короткая пауза") return " , ";
-            if (
-              [
-                "радостно", "радость", "весело", "грустно", "печально", "злость",
-                "удивление", "нежно", "иронично", "разговорный тон", "профессиональный тон",
-                "шёпот", "шепот", "громче", "тише", "быстрее", "медленнее",
-                "спокойно", "уверенно", "бодро", "энергично", "смех", "вздох", "вдох", "кашель"
-              ].includes(key)
-            ) {
-              return " ";
-            }
-            // Keep user text (e.g. [Регистрация], [ИНН], {клиент})
-            return ` ${inner} `;
-          })
-          .replace(/\s+/g, " ")
-          .trim();
-
-        const utterance = new SpeechSynthesisUtterance(cleanText);
-        utterance.rate = playbackRate;
-
-        utterance.onstart = () => {
-          setIsPlaying(true);
-          setIsLoading(false);
-        };
-        utterance.onend = () => {
-          setIsPlaying(false);
-        };
-        utterance.onerror = (e) => {
-          console.error("SpeechSynthesis error:", e);
-          setIsPlaying(false);
-          setIsLoading(false);
-        };
-
-        utteranceRef.current = utterance;
-        synthRef.current.speak(utterance);
+        speakBrowserText(textToSpeak);
 
         const newClipId = `clip-${Date.now()}`;
         const newHistoryItem: TTSHistoryItem = {
@@ -476,18 +486,23 @@ export default function App() {
         setActiveClipId(newClipId);
       } catch (err: any) {
         setErrorMessage(err.message || "Ошибка локального синтеза речи.");
-        setIsLoading(false);
       }
       return;
     }
 
     // Gemini Server-Side TTS Engine producing MP3
+    const requestId = ++ttsRequestIdRef.current;
+    const controller = new AbortController();
+    ttsAbortControllerRef.current = controller;
+    setIsLoading(true);
+
     try {
       const response = await fetch("/api/tts", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
         },
+        signal: controller.signal,
         body: JSON.stringify({
           text: textToSpeak,
           voice: activeCustomProfile ? activeCustomProfile.analysis?.closestVoice || "Charon" : selectedVoice,
@@ -511,7 +526,10 @@ export default function App() {
         }),
       });
 
+      if (requestId !== ttsRequestIdRef.current) return;
+
       const data = await response.json().catch(() => ({}));
+      if (requestId !== ttsRequestIdRef.current) return;
 
       if (!response.ok || !data.audioBase64) {
         if (response.status === 429 || data.isRateLimit) {
@@ -524,12 +542,15 @@ export default function App() {
         throw new Error(data.error || "Не удалось сгенерировать речь.");
       }
 
+      if (ttsAbortControllerRef.current === controller) {
+        ttsAbortControllerRef.current = null;
+      }
+
       setIsRateLimited(false);
       setRateLimitCountdown(null);
 
       const mimeType = data.mimeType === "audio/mpeg" ? "audio/mpeg" : "audio/mp3";
       const audioUrl = `data:${mimeType};base64,${data.audioBase64}`;
-      setCurrentAudioUrl(audioUrl);
 
       const voiceLabel = activeCustomProfile
         ? activeCustomProfile.name
@@ -550,19 +571,17 @@ export default function App() {
 
       setHistory((prev) => [newHistoryItem, ...prev.slice(0, 9)]);
       setActiveClipId(newClipId);
+      setPlayerPlayNonce((n) => n + 1);
       setIsLoading(false);
-
-      // Auto-play generated audio
-      setTimeout(() => {
-        const audioEl = document.querySelector("#active-audio-player audio") as HTMLAudioElement;
-        if (audioEl) {
-          audioEl.currentTime = 0;
-          audioEl.playbackRate = playbackRate;
-          audioEl.play().catch(console.error);
-          setIsPlaying(true);
-        }
-      }, 50);
     } catch (err: any) {
+      if (requestId !== ttsRequestIdRef.current) return;
+      if (err instanceof DOMException && err.name === "AbortError") {
+        setIsLoading(false);
+        return;
+      }
+      if (ttsAbortControllerRef.current === controller) {
+        ttsAbortControllerRef.current = null;
+      }
       console.error("Speech synthesis request failed:", err);
       const isLimit =
         err?.message?.includes("429") ||
@@ -585,42 +604,43 @@ export default function App() {
 
   // Play clip from history
   const handlePlayClip = (item: TTSHistoryItem) => {
+    invalidatePendingTts();
+    stopSpeechSynthesis();
+    setSampleStopNonce((n) => n + 1);
+    setErrorMessage(null);
     setActiveClipId(item.id);
     setSelectedStyle(item.style);
 
     if (item.audioUrl) {
-      setCurrentAudioUrl(item.audioUrl);
-      setTimeout(() => {
-        const audioEl = document.querySelector("#active-audio-player audio") as HTMLAudioElement;
-        if (audioEl) {
-          audioEl.currentTime = 0;
-          audioEl.playbackRate = playbackRate;
-          audioEl.play().catch(console.error);
-          setIsPlaying(true);
-        }
-      }, 50);
+      setPlayerPlayNonce((n) => n + 1);
     } else if (item.engine === "browser") {
-      setText(item.text);
-      if (synthRef.current) {
-        synthRef.current.cancel();
-        const cleanText = item.text.replace(/\[[^\]]+\]/g, "");
-        const utterance = new SpeechSynthesisUtterance(cleanText);
-        utterance.rate = playbackRate;
-        utterance.onstart = () => setIsPlaying(true);
-        utterance.onend = () => setIsPlaying(false);
-        synthRef.current.speak(utterance);
+      setPlayerStopNonce((n) => n + 1);
+      setIsPlaying(false);
+      try {
+        speakBrowserText(item.text);
+      } catch (err: any) {
+        setErrorMessage(err.message || "Ошибка локального синтеза речи.");
       }
+    } else {
+      setPlayerStopNonce((n) => n + 1);
+      setIsPlaying(false);
     }
   };
 
   const handleDeleteClip = (id: string) => {
     setHistory((prev) => prev.filter((item) => item.id !== id));
     if (activeClipId === id) {
+      stopSpeechSynthesis();
+      setPlayerStopNonce((n) => n + 1);
+      setIsPlaying(false);
       setActiveClipId(null);
     }
   };
 
   const handleClearHistory = () => {
+    stopSpeechSynthesis();
+    setPlayerStopNonce((n) => n + 1);
+    setIsPlaying(false);
     setHistory([]);
     setActiveClipId(null);
   };
@@ -633,6 +653,13 @@ export default function App() {
     : VOICES.find((v) => v.id === selectedVoice) || VOICES[0];
 
   const currentStyleObj = VOICE_STYLES.find((s) => s.id === selectedStyle) || VOICE_STYLES[0];
+  const activeClip = history.find((item) => item.id === activeClipId) ?? null;
+  const activeAudioUrl = activeClip?.audioUrl ?? null;
+  const activePlayerVoiceName = activeClip?.voice || currentVoiceObj?.name;
+  const activePlayerStyleName = activeClip
+    ? VOICE_STYLES.find((s) => s.id === activeClip.style)?.label || activeClip.style
+    : currentStyleObj?.label;
+  const activePlayerFormat = activeClip?.format || "mp3";
 
   const storageErrors = [
     profilesError && "профили голосов",
@@ -687,6 +714,7 @@ export default function App() {
                 type="button"
                 id="engine-btn-gemini"
                 onClick={() => {
+                  stopAllAudioSources();
                   setEngine("gemini");
                   setErrorMessage(null);
                 }}
@@ -704,6 +732,7 @@ export default function App() {
                 type="button"
                 id="engine-btn-browser"
                 onClick={() => {
+                  stopAllAudioSources();
                   setEngine("browser");
                   setErrorMessage(null);
                 }}
@@ -814,6 +843,13 @@ export default function App() {
             userVoiceProfiles={userVoiceProfiles}
             onOpenVoiceModal={handleOpenVoiceModal}
             onDeleteProfile={handleDeleteVoiceProfile}
+            stopNonce={sampleStopNonce}
+            onSamplePlayStart={() => {
+              invalidatePendingTts();
+              stopSpeechSynthesis();
+              setPlayerStopNonce((n) => n + 1);
+              setIsPlaying(false);
+            }}
           />
         </div>
 
@@ -881,15 +917,22 @@ export default function App() {
             <span>Аудиоплеер и форма волны</span>
           </h3>
           <AudioPlayerBar
-            audioUrl={currentAudioUrl}
+            audioUrl={activeAudioUrl}
             isPlaying={isPlaying}
+            playNonce={playerPlayNonce}
+            stopNonce={playerStopNonce}
+            onBeforePlay={() => {
+              invalidatePendingTts();
+              stopSpeechSynthesis();
+              setSampleStopNonce((n) => n + 1);
+            }}
             onPlay={() => setIsPlaying(true)}
             onPause={() => setIsPlaying(false)}
             onReplay={() => setIsPlaying(true)}
-            voiceName={currentVoiceObj?.name}
-            styleName={currentStyleObj?.label}
+            voiceName={activePlayerVoiceName}
+            styleName={activePlayerStyleName}
             playbackRate={playbackRate}
-            format="mp3"
+            format={activePlayerFormat}
           />
         </div>
 

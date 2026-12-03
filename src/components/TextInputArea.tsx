@@ -3,6 +3,7 @@ import { SamplePreset } from "../types";
 import { Type, Sparkles, Trash2, Copy, Check, Gauge, Volume2, ShieldCheck, Eye, EyeOff, History, Upload, BookmarkPlus } from "lucide-react";
 import { useState, useRef } from "react";
 import { TagSelector } from "./TagSelector";
+import { prepareSpeechText } from "../speechTags";
 
 interface TextInputAreaProps {
   text: string;
@@ -34,33 +35,12 @@ export function TextInputArea({
   const wordCount = text.trim() ? text.trim().split(/\s+/).length : 0;
   const charCount = text.length;
 
-  // Extract bracketed tags for intelligence banner
-  const detectedTags = Array.from(new Set(text.match(/\[[^\]]+\]/g) || []));
+  // Extract bracketed or curly tags for intelligence banner
+  const detectedTags = Array.from(new Set(text.match(/[\[\{][^\]\}]+[\]\}]/g) || []));
   const hasTags = detectedTags.length > 0;
 
-  // Calculate clean text preview without tags, preserving all user words
-  const cleanSpokenPreview = text
-    .replace(/[\[\{]([^\]\}]+)[\]\}]/g, (_match, inner) => {
-      const key = inner.trim().toLowerCase();
-      if (key === "пауза" || key === "длинная пауза") return " ... ";
-      if (key === "короткая пауза") return " , ";
-      if (key === "смех" || key === "смешок") return " 😆 ";
-      if (key === "вздох" || key === "вдох") return " 💨 ";
-      if (
-        [
-          "радостно", "грустно", "злость", "удивление", "нежно",
-          "иронично", "разговорный тон", "профессиональный тон",
-          "шёпот", "шепот", "громче", "тише", "быстрее", "медленнее",
-          "спокойно", "уверенно", "бодро", "энергично"
-        ].includes(key)
-      ) {
-        return " ";
-      }
-      // Preserve user content inside brackets (e.g. [Регистрация] -> Регистрация)
-      return ` ${inner} `;
-    })
-    .replace(/\s+/g, " ")
-    .trim();
+  // Calculate clean text preview using the shared speech tag parser
+  const cleanSpokenPreview = prepareSpeechText(text, "preview").text;
 
   const handleCopy = () => {
     if (!text) return;

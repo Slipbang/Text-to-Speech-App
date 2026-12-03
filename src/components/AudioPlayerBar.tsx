@@ -13,6 +13,9 @@ import { AudioVisualizer } from "./AudioVisualizer";
 interface AudioPlayerBarProps {
   audioUrl: string | null;
   isPlaying: boolean;
+  playNonce?: number;
+  stopNonce?: number;
+  onBeforePlay?: () => void;
   onPlay: () => void;
   onPause: () => void;
   onReplay: () => void;
@@ -25,6 +28,9 @@ interface AudioPlayerBarProps {
 export function AudioPlayerBar({
   audioUrl,
   isPlaying,
+  playNonce = 0,
+  stopNonce = 0,
+  onBeforePlay,
   onPlay,
   onPause,
   onReplay,
@@ -40,27 +46,123 @@ export function AudioPlayerBar({
   const [isMuted, setIsMuted] = useState(false);
   const [downloaded, setDownloaded] = useState(false);
 
-  // Sync playback rate to audio element
+  const playAttemptRef = useRef(0);
+  const lastPlayNonceRef = useRef(playNonce);
+  const lastStopNonceRef = useRef(stopNonce);
+  const prevAudioUrlRef = useRef<string | null>(null);
+  const isSwitchingRef = useRef(false);
+
+  const applyAudioSettings = (audio: HTMLAudioElement) => {
+    audio.defaultPlaybackRate = playbackRate;
+    audio.playbackRate = playbackRate;
+    audio.volume = isMuted ? 0 : volume;
+  };
+
+  const attemptPlay = (fromStart: boolean, isReplay = false) => {
+    const audio = audioRef.current;
+    if (!audio || !audioUrl) return;
+    const attempt = ++playAttemptRef.current;
+    onBeforePlay?.();
+    if (fromStart) {
+      audio.currentTime = 0;
+      setCurrentTime(0);
+    }
+    applyAudioSettings(audio);
+
+    let playResult: Promise<void> | undefined;
+    try {
+      playResult = audio.play();
+    } catch {
+      if (playAttemptRef.current === attempt) {
+        onPause();
+      }
+      return;
+    }
+
+    if (playResult && typeof playResult.then === "function") {
+      playResult.then(
+        () => {
+          if (playAttemptRef.current === attempt) {
+            if (isReplay) {
+              onReplay();
+            } else {
+              onPlay();
+            }
+          }
+        },
+        () => {
+          if (playAttemptRef.current === attempt) {
+            if (!audio.paused) {
+              audio.pause();
+            }
+            onPause();
+          }
+        }
+      );
+    } else if (isReplay) {
+      onReplay();
+    } else {
+      onPlay();
+    }
+  };
+
+  // Sync playback rate and volume whenever settings change or audio element mounts/reloads
   useEffect(() => {
     if (audioRef.current) {
-      audioRef.current.playbackRate = playbackRate;
+      applyAudioSettings(audioRef.current);
     }
-  }, [playbackRate]);
+  }, [playbackRate, volume, isMuted, audioUrl]);
 
-  // Sync volume to audio element
+  // Handle source changes and explicit play triggers
   useEffect(() => {
-    if (audioRef.current) {
-      audioRef.current.volume = isMuted ? 0 : volume;
+    if (!audioUrl) {
+      playAttemptRef.current += 1;
+      prevAudioUrlRef.current = null;
+      lastPlayNonceRef.current = playNonce;
+      setCurrentTime(0);
+      setDuration(0);
+      onPause();
+      return;
     }
-  }, [volume, isMuted]);
 
-  // Handle source changes
+    const audio = audioRef.current;
+    if (!audio) return;
+
+    const sourceChanged = prevAudioUrlRef.current !== audioUrl;
+    const shouldPlay = playNonce !== lastPlayNonceRef.current;
+    lastPlayNonceRef.current = playNonce;
+
+    if (sourceChanged) {
+      prevAudioUrlRef.current = audioUrl;
+      playAttemptRef.current += 1;
+      isSwitchingRef.current = true;
+      audio.pause();
+      audio.src = audioUrl;
+      applyAudioSettings(audio);
+      audio.load();
+      isSwitchingRef.current = false;
+      setCurrentTime(0);
+      setDuration(0);
+      if (!shouldPlay) {
+        onPause();
+      }
+    }
+
+    if (shouldPlay) {
+      attemptPlay(true);
+    }
+  }, [audioUrl, playNonce]);
+
+  // Handle external stop requests (e.g. switching engine, playing a sample, or local speech)
   useEffect(() => {
-    if (!audioRef.current || !audioUrl) return;
-    audioRef.current.src = audioUrl;
-    audioRef.current.load();
-    setCurrentTime(0);
-  }, [audioUrl]);
+    if (stopNonce === lastStopNonceRef.current) return;
+    lastStopNonceRef.current = stopNonce;
+    playAttemptRef.current += 1;
+    if (audioRef.current && !audioRef.current.paused) {
+      audioRef.current.pause();
+    }
+    onPause();
+  }, [stopNonce]);
 
   const handleTimeUpdate = () => {
     if (audioRef.current) {
@@ -73,11 +175,13 @@ export function AudioPlayerBar({
 
   const handleLoadedMetadata = () => {
     if (audioRef.current) {
+      applyAudioSettings(audioRef.current);
       setDuration(audioRef.current.duration || 0);
     }
   };
 
   const handleEnded = () => {
+    playAttemptRef.current += 1;
     onPause();
     setCurrentTime(0);
   };
@@ -93,20 +197,17 @@ export function AudioPlayerBar({
   const handleTogglePlay = () => {
     if (!audioUrl) return;
     if (isPlaying) {
+      playAttemptRef.current += 1;
       audioRef.current?.pause();
       onPause();
     } else {
-      audioRef.current?.play().catch(console.error);
-      onPlay();
+      attemptPlay(false);
     }
   };
 
   const handleReplayInternal = () => {
-    if (audioRef.current) {
-      audioRef.current.currentTime = 0;
-      audioRef.current.play().catch(console.error);
-      onReplay();
-    }
+    if (!audioUrl || !audioRef.current) return;
+    attemptPlay(true, true);
   };
 
   const handleDownload = () => {
@@ -149,9 +250,18 @@ export function AudioPlayerBar({
         ref={audioRef}
         onTimeUpdate={handleTimeUpdate}
         onLoadedMetadata={handleLoadedMetadata}
+        onDurationChange={handleLoadedMetadata}
         onEnded={handleEnded}
-        onPlay={onPlay}
-        onPause={onPause}
+        onPlay={() => {
+          if (!isSwitchingRef.current) onPlay();
+        }}
+        onPause={() => {
+          if (!isSwitchingRef.current) onPause();
+        }}
+        onError={() => {
+          playAttemptRef.current += 1;
+          onPause();
+        }}
         className="hidden"
       />
 
