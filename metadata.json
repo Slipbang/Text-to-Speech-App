@@ -1,0 +1,10 @@
+{
+  "name": "Remix Remix Text-to-Speech",
+  "description": "A clean, responsive text-to-speech app allowing users to type text, choose from various voice styles and characters, and hear it spoken aloud.",
+  "requestFramePermissions": [
+    "microphone"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
