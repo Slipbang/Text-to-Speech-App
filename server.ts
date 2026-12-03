@@ -2,7 +2,7 @@ import express, { type ErrorRequestHandler, type RequestHandler } from "express"
 import path from "path";
 import crypto from "crypto";
 import { createServer as createViteServer } from "vite";
-import { ApiError, GoogleGenAI, Modality } from "@google/genai";
+import { ApiError, GoogleGenAI, Modality, ThinkingLevel } from "@google/genai";
 import "dotenv/config";
 import {
   isVoiceAnalysis,
@@ -16,7 +16,7 @@ import {
 import { prepareSpeechText } from "./src/speechTags.ts";
 
 const app = express();
-const PORT = 3000;
+const PORT = Number(process.env.PORT) || 3000;
 
 // In-memory cache for synthesized audio to eliminate redundant Gemini API requests and avoid rate limits
 interface CachedAudio {
@@ -289,31 +289,47 @@ Determine:
 Return valid JSON matching the response schema with all fields filled in.`;
 
   let result: string | undefined;
-  try {
-    const ai = new GoogleGenAI({
-      apiKey,
-      httpOptions: { headers: { "User-Agent": "aistudio-build" } },
-    });
-    const response = await ai.models.generateContent({
-      model: "gemini-3.8-flash",
-      contents: [{ role: "user", parts: [
-        { inlineData: { mimeType: cleanMime, data: sample.base64 } },
-        { text: prompt },
-      ] }],
-      config: { responseMimeType: "application/json", responseJsonSchema: voiceAnalysisSchema },
-    });
-    result = response.text;
-  } catch (error) {
-    const status = error instanceof ApiError ? error.status : undefined;
-    console.warn("Gemini voice analysis request failed", status ?? "without an HTTP status");
-    if (status === 400) {
-      return res.status(400).json({ error: "Gemini отклонил аудиообразец. Попробуйте другой файл или запись." });
+  let lastStatus: number | undefined;
+  const analysisModels = ["gemini-4-hydrogen", "gemini-3.1-flash-lite"];
+  const ai = new GoogleGenAI({
+    apiKey,
+    httpOptions: { headers: { "User-Agent": "aistudio-build" } },
+  });
+
+  for (const modelName of analysisModels) {
+    try {
+      const response = await ai.models.generateContent({
+        model: modelName,
+        contents: [{ role: "user", parts: [
+          { inlineData: { mimeType: cleanMime, data: sample.base64 } },
+          { text: prompt },
+        ] }],
+        config: {
+          responseMimeType: "application/json",
+          responseJsonSchema: voiceAnalysisSchema,
+          ...(modelName === "gemini-4-hydrogen"
+            ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+            : {}),
+        },
+      });
+      result = response.text;
+      break;
+    } catch (error) {
+      lastStatus = error instanceof ApiError ? error.status : undefined;
+      console.warn("Gemini voice analysis request failed", modelName, lastStatus ?? "without an HTTP status", error instanceof Error ? error.message : "");
+      if (lastStatus === 400) {
+        return res.status(400).json({ error: "Gemini отклонил аудиообразец. Попробуйте другой файл или запись." });
+      }
+      if (lastStatus === 413) {
+        return res.status(413).json({ error: VOICE_SAMPLE_TOO_LARGE });
+      }
+      // Retry with fallback model on transient 429/5xx availability spikes
     }
-    if (status === 429) {
+  }
+
+  if (result === undefined) {
+    if (lastStatus === 429) {
       return res.status(429).json({ error: "Лимит запросов Gemini исчерпан. Попробуйте позже." });
-    }
-    if (status === 413) {
-      return res.status(413).json({ error: VOICE_SAMPLE_TOO_LARGE });
     }
     return res.status(502).json({ error: "Gemini сейчас не может проанализировать голос. Попробуйте позже." });
   }
@@ -424,6 +440,7 @@ app.post("/api/tts", async (req, res) => {
 
     const ai = new GoogleGenAI({
       apiKey,
+      apiVersion: "v1beta",
       httpOptions: {
         headers: {
           "User-Agent": "aistudio-build",
