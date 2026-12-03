@@ -401,6 +401,8 @@ export default function App() {
 
     setErrorMessage(null);
     setIsLoading(true);
+    setIsRateLimited(false);
+    setRateLimitCountdown(null);
 
     // Stop any ongoing playback
     if (synthRef.current) {
@@ -493,16 +495,31 @@ export default function App() {
           pitch: selectedPitch,
           pitchLock,
           customPrompt: customInstruction.trim() || undefined,
-          userProfile: activeCustomProfile || undefined,
+          userProfile: activeCustomProfile
+            ? {
+                name: activeCustomProfile.name,
+                analysis: activeCustomProfile.analysis
+                  ? {
+                      closestVoice: activeCustomProfile.analysis.closestVoice,
+                      mimicPrompt: activeCustomProfile.analysis.mimicPrompt,
+                      gender: activeCustomProfile.analysis.gender,
+                      timbre: activeCustomProfile.analysis.timbre,
+                    }
+                  : undefined,
+              }
+            : undefined,
         }),
       });
 
-      const data = await response.json();
+      const data = await response.json().catch(() => ({}));
 
       if (!response.ok || !data.audioBase64) {
         if (response.status === 429 || data.isRateLimit) {
           setIsRateLimited(true);
           setRateLimitCountdown(20);
+        }
+        if (response.ok && !data.audioBase64) {
+          throw new Error("Gemini не вернул аудиофайл. Повторите попытку.");
         }
         throw new Error(data.error || "Не удалось сгенерировать речь.");
       }
@@ -715,6 +732,7 @@ export default function App() {
         {errorMessage && (
           <div
             id="error-banner"
+            role="alert"
             className={`p-4 rounded-xl border text-xs flex items-start gap-3 shadow-xs ${
               isRateLimited
                 ? "bg-amber-50/95 border-amber-300 text-amber-950"

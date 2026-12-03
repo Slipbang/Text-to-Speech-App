@@ -26,10 +26,19 @@ interface CachedAudio {
 const audioCache = new Map<string, CachedAudio>();
 const MAX_CACHE_ENTRIES = 60;
 
-function getAudioCacheKey(text: string, voice: string, style: string, pitch: string, pitchLock: boolean, customPrompt?: string): string {
+function getAudioCacheKey(request: {
+  models: string[];
+  contents: Array<{ role: "user"; parts: SpeechPart[] }>;
+  config: {
+    responseModalities: Modality[];
+    speechConfig: {
+      voiceConfig: { prebuiltVoiceConfig: { voiceName: string } };
+    };
+  };
+}): string {
   return crypto
     .createHash("sha256")
-    .update(`${text.trim()}|${voice}|${style}|${pitch}|${pitchLock}|${customPrompt || ""}`)
+    .update(JSON.stringify(request))
     .digest("hex");
 }
 
@@ -46,30 +55,80 @@ async function getMp3Encoder() {
   return Encoder;
 }
 
-// Helper to convert WAV or 16-bit PCM buffer into standard MP3 buffer
-async function wavOrPcmToMp3Buffer(audioBuffer: Buffer, sampleRate = 24000, numChannels = 1, kbps = 128): Promise<Buffer> {
-  let pcmData = audioBuffer;
+interface PcmAudio {
+  data: Buffer;
+  sampleRate: number;
+  channels: number;
+}
 
-  // If buffer has a RIFF WAV header, strip the header to get pure 16-bit PCM samples
-  if (audioBuffer.length > 44 && audioBuffer.toString("ascii", 0, 4) === "RIFF") {
-    const dataIndex = audioBuffer.indexOf("data");
-    if (dataIndex !== -1 && dataIndex + 8 <= audioBuffer.length) {
-      pcmData = audioBuffer.subarray(dataIndex + 8);
-    } else {
-      pcmData = audioBuffer.subarray(44);
-    }
+function getWavPcm(audioBuffer: Buffer): PcmAudio {
+  if (audioBuffer.toString("ascii", 0, 4) !== "RIFF" || audioBuffer.toString("ascii", 8, 12) !== "WAVE") {
+    throw new Error("Gemini returned an invalid WAV audio response.");
   }
 
-  // Ensure byte length is even (16-bit = 2 bytes per sample)
-  const safeLength = pcmData.byteLength - (pcmData.byteLength % 2);
-  const samples = new Int16Array(
-    pcmData.buffer,
-    pcmData.byteOffset,
-    safeLength / 2
+  let format: number | undefined;
+  let channels: number | undefined;
+  let sampleRate: number | undefined;
+  let bitsPerSample: number | undefined;
+  let pcmData: Buffer | undefined;
+
+  for (let offset = 12; offset + 8 <= audioBuffer.length;) {
+    const chunkName = audioBuffer.toString("ascii", offset, offset + 4);
+    const chunkSize = audioBuffer.readUInt32LE(offset + 4);
+    const chunkStart = offset + 8;
+    const chunkEnd = chunkStart + chunkSize;
+    if (chunkEnd > audioBuffer.length) {
+      throw new Error("Gemini returned a truncated WAV audio response.");
+    }
+
+    if (chunkName === "fmt " && chunkSize >= 16) {
+      format = audioBuffer.readUInt16LE(chunkStart);
+      channels = audioBuffer.readUInt16LE(chunkStart + 2);
+      sampleRate = audioBuffer.readUInt32LE(chunkStart + 4);
+      bitsPerSample = audioBuffer.readUInt16LE(chunkStart + 14);
+    } else if (chunkName === "data") {
+      pcmData = audioBuffer.subarray(chunkStart, chunkEnd);
+    }
+
+    offset = chunkEnd + (chunkSize % 2);
+  }
+
+  if (format !== 1 || bitsPerSample !== 16 || channels !== 1 || !sampleRate || !pcmData?.length) {
+    throw new Error("Gemini returned WAV audio in an unsupported format. Expected 16-bit PCM.");
+  }
+
+  return { data: pcmData, sampleRate, channels };
+}
+
+function getPcmAudio(audioBuffer: Buffer, mimeType: string | undefined): PcmAudio {
+  const parameters = Object.fromEntries(
+    (mimeType ?? "").split(";").slice(1).map((part) => {
+      const [key, value] = part.split("=", 2);
+      return [key.trim().toLowerCase(), value?.trim()];
+    }).filter(([key, value]) => key && value)
   );
+  const sampleRate = Number(parameters.rate ?? parameters.samplerate ?? 24000);
+  const channels = Number(parameters.channels ?? 1);
+
+  if (!Number.isFinite(sampleRate) || sampleRate <= 0 || channels !== 1) {
+    throw new Error("Gemini returned PCM audio with invalid audio parameters.");
+  }
+
+  return { data: audioBuffer, sampleRate, channels };
+}
+
+function getPcmSamples(pcm: PcmAudio): Int16Array {
+  if (!pcm.data.length || pcm.data.length % 2 !== 0) {
+    throw new Error("Gemini returned empty or incomplete 16-bit PCM audio.");
+  }
+  return new Int16Array(pcm.data.buffer, pcm.data.byteOffset, pcm.data.length / 2);
+}
+
+async function pcmToMp3Buffer(pcm: PcmAudio, kbps = 128): Promise<Buffer> {
+  const samples = getPcmSamples(pcm);
 
   const Mp3Encoder = await getMp3Encoder();
-  const encoder = new Mp3Encoder(numChannels, sampleRate, kbps);
+  const encoder = new Mp3Encoder(pcm.channels, pcm.sampleRate, kbps);
   const maxBlockSize = 1152;
   const mp3Data: Buffer[] = [];
 
@@ -87,6 +146,22 @@ async function wavOrPcmToMp3Buffer(audioBuffer: Buffer, sampleRate = 24000, numC
   }
 
   return Buffer.concat(mp3Data);
+}
+
+async function geminiAudioToMp3(audioBuffer: Buffer, mimeType: string | undefined): Promise<{ mp3: Buffer; duration: number }> {
+  const normalizedMime = mimeType?.toLowerCase().split(";")[0].trim() ?? "";
+  if (normalizedMime && !["audio/wav", "audio/l16", "audio/pcm"].includes(normalizedMime)) {
+    throw new Error(`Gemini returned unsupported audio format: ${mimeType || "unknown"}.`);
+  }
+  const isWav = normalizedMime === "audio/wav" || (!normalizedMime && audioBuffer.toString("ascii", 0, 4) === "RIFF");
+  const pcm = isWav ? getWavPcm(audioBuffer) : getPcmAudio(audioBuffer, mimeType);
+  const mp3 = await pcmToMp3Buffer(pcm);
+  const duration = pcm.data.length / (pcm.sampleRate * pcm.channels * 2);
+  return { mp3, duration };
+}
+
+function isGeminiQuotaError(error: unknown): error is ApiError {
+  return error instanceof ApiError && error.status === 429;
 }
 
 // Health check endpoint
@@ -330,12 +405,12 @@ function processScriptForConsistentPitch(
     const key = inner.trim().toLowerCase();
 
     // 1. Known pause or sound effect: replace with inline acoustic tag
-    if (VOCAL_BURSTS_MAP[key]) {
+    if (Object.prototype.hasOwnProperty.call(VOCAL_BURSTS_MAP, key)) {
       return VOCAL_BURSTS_MAP[key];
     }
 
     // 2. Known emotional or delivery nuance: record for speechMetadata.style
-    if (EMOTIONS_STYLE_MAP[key]) {
+    if (Object.prototype.hasOwnProperty.call(EMOTIONS_STYLE_MAP, key)) {
       emotionNotes.push(EMOTIONS_STYLE_MAP[key]);
       return " ";
     }
@@ -445,8 +520,34 @@ app.post("/api/tts", async (req, res) => {
     const baseStylePrefix = customPrompt?.trim() || STYLE_PROMPTS[style] || STYLE_PROMPTS.demo;
     const combinedBaseStyle = [baseStylePrefix, voiceMimicInstruction].filter(Boolean).join(". ");
 
-    // Check in-memory audio cache to avoid duplicate API calls and prevent quota exhaustion
-    const cacheKey = getAudioCacheKey(text, effectiveVoice, style, pitch, pitchLock, customPrompt);
+    // Process script into the same payload used for cache identity and generation.
+    const speechParts = processScriptForConsistentPitch(
+      text.trim(),
+      combinedBaseStyle,
+      pitch,
+      pitchLock
+    );
+    const modelsToTry = ["gemini-3.8-flash-lite-tts", "gemini-3.8-flash-tts"];
+    const generationConfig = {
+      responseModalities: [Modality.AUDIO],
+      speechConfig: {
+        voiceConfig: {
+          prebuiltVoiceConfig: { voiceName: selectedVoice },
+        },
+      },
+    };
+    const generationRequest = {
+      contents: [{ role: "user" as const, parts: speechParts }],
+      config: generationConfig,
+    };
+
+    // The profile's effective instructions are embedded in speechParts, so profile audio
+    // samples and unrelated metadata do not need to be sent to the synthesis API.
+    const cacheKey = getAudioCacheKey({
+      models: modelsToTry,
+      contents: generationRequest.contents,
+      config: generationConfig,
+    });
     if (audioCache.has(cacheKey)) {
       const cached = audioCache.get(cacheKey)!;
       return res.json({
@@ -461,69 +562,72 @@ app.post("/api/tts", async (req, res) => {
       });
     }
 
-    // Process script into unified continuous audio track with rock-solid pitch stability and verbatim accuracy
-    const speechParts = processScriptForConsistentPitch(
-      text.trim(),
-      combinedBaseStyle,
-      pitch,
-      pitchLock
-    );
-
-    // Use lightweight high-throughput 'gemini-3.8-flash-lite-tts' as primary to maximize RPM quotas
-    // and automatically fall back to 'gemini-3.8-flash-tts' with backoff on rate limits
-    const modelsToTry = ["gemini-3.8-flash-lite-tts", "gemini-3.8-flash-tts"];
-    let lastError: any = null;
-    let rawBuffer: Buffer | null = null;
+    // Use lightweight high-throughput TTS first, then fall back to the full TTS model.
+    let mp3Buffer: Buffer | null = null;
+    let roundedDuration = 0;
+    let sawQuotaError = false;
+    let sawAudioLessResponse = false;
 
     for (const modelName of modelsToTry) {
       for (let attempt = 1; attempt <= 2; attempt++) {
         try {
           const response = await ai.models.generateContent({
             model: modelName,
-            contents: [{ role: "user", parts: speechParts }],
-            config: {
-              responseModalities: [Modality.AUDIO],
-              speechConfig: {
-                voiceConfig: {
-                  prebuiltVoiceConfig: { voiceName: selectedVoice },
-                },
-              },
-            },
+            ...generationRequest,
           });
 
-          const inlineData = response.candidates?.[0]?.content?.parts?.[0]?.inlineData;
-          if (inlineData?.data) {
-            rawBuffer = Buffer.from(inlineData.data, "base64");
+          const audioPart = response.candidates
+            ?.flatMap((candidate) => candidate.content?.parts ?? [])
+            .find((part) => part.inlineData?.data);
+          if (!audioPart?.inlineData?.data) {
+            sawAudioLessResponse = true;
             break;
           }
-        } catch (err: any) {
-          lastError = err;
-          const errMsg = err?.message || "";
-          const isRateLimit =
-            errMsg.includes("429") || errMsg.includes("RESOURCE_EXHAUSTED") || errMsg.includes("quota");
-          if (isRateLimit && attempt < 2) {
-            // Wait 1.5s before retry
-            await new Promise((r) => setTimeout(r, 1500));
-            continue;
+
+          try {
+            const audioBuffer = Buffer.from(audioPart.inlineData.data, "base64");
+            const convertedAudio = await geminiAudioToMp3(audioBuffer, audioPart.inlineData.mimeType);
+            if (!convertedAudio.mp3.length) {
+              throw new Error("The audio encoder returned an empty MP3.");
+            }
+            mp3Buffer = convertedAudio.mp3;
+            roundedDuration = Math.round(convertedAudio.duration * 10) / 10;
+          } catch {
+            // Try the fallback model when the response cannot be converted into usable audio.
           }
-          break; // try fallback model
+          break;
+        } catch (error) {
+          if (isGeminiQuotaError(error)) {
+            sawQuotaError = true;
+            if (attempt < 2) {
+              // Wait 1.5s before retry
+              await new Promise((r) => setTimeout(r, 1500));
+              continue;
+            }
+          }
+          break;
         }
       }
 
-      if (rawBuffer) break;
+      if (mp3Buffer) break;
     }
 
-    if (!rawBuffer) {
-      throw lastError || new Error("No audio returned from speech synthesis model.");
+    if (!mp3Buffer) {
+      if (sawQuotaError) {
+        return res.status(429).json({
+          error: "Превышен лимит запросов Gemini API. Подождите и повторите озвучивание.",
+          isRateLimit: true,
+        });
+      }
+      return res.status(502).json({
+        error: sawAudioLessResponse
+          ? "Gemini завершил синтез без аудиоданных. Повторите попытку."
+          : "Gemini не смог подготовить аудиофайл. Повторите попытку.",
+        isRateLimit: false,
+      });
     }
 
-    // Convert 24kHz audio (WAV/PCM) to standard MP3 (128 kbps)
-    const mp3Buffer = await wavOrPcmToMp3Buffer(rawBuffer, 24000, 1, 128);
     const audioBase64 = mp3Buffer.toString("base64");
-
-    // Calculate approximate duration in seconds (24000 samples/sec * 2 bytes/sample = 48000 bytes/sec)
-    const durationSeconds = Math.max(0.5, rawBuffer.length / 48000);
-    const roundedDuration = Math.round(durationSeconds * 10) / 10;
 
     // Cache the synthesized audio in memory
     if (audioCache.size >= MAX_CACHE_ENTRIES) {
@@ -545,18 +649,15 @@ app.post("/api/tts", async (req, res) => {
       voice: isCustomVoice ? (userProfile?.name || "Голос начальника") : selectedVoice,
       style,
     });
-  } catch (error: any) {
+  } catch (error: unknown) {
     console.error("TTS generation error:", error);
-    let message = error?.message || "Failed to generate speech.";
-    const isRateLimit =
-      message.includes("429") || message.includes("RESOURCE_EXHAUSTED") || message.includes("quota");
-
-    if (isRateLimit) {
-      message =
-        "Превышен минутный лимит обращений к Gemini API (429). Пожалуйста, подождите 20-30 секунд и повторите озвучку.";
-    }
-
-    return res.status(isRateLimit ? 429 : 500).json({ error: message, isRateLimit });
+    const isRateLimit = isGeminiQuotaError(error);
+    return res.status(isRateLimit ? 429 : 502).json({
+      error: isRateLimit
+        ? "Превышен лимит запросов Gemini API. Подождите и повторите озвучивание."
+        : "Не удалось подготовить аудиофайл через Gemini. Повторите попытку.",
+      isRateLimit,
+    });
   }
 });
 
