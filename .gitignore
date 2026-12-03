@@ -6,5 +6,6 @@ coverage/
 *.log
 .env*
 .codex/
+.idea
 AGENTS.md
 !.env.example
